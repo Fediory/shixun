@@ -278,6 +278,19 @@ def _weekday_roster(stores, employees, shifts, worked):
     completed = [row for row in worked if row['employee_id'] in fixed]
     completed.extend({key: row[key] for key in ('employee_id', 'start_at', 'end_at')}
                      for row in weekday_shifts)
+    # Publish the two login examples' existing work records in the visible roster.
+    # The hours engine unions these intervals with worked_time, avoiding double counting.
+    employees_by_id = {row['id']: row for row in employees}
+    for record in worked:
+        eid = record['employee_id']
+        if eid not in {'E1', 'E2'}:
+            continue
+        window = {key: record[key] for key in ('start_at', 'end_at')}
+        employee = employees_by_id[eid]
+        employee['availability'].append(dict(window))
+        weekday_shifts.append(dict(window, id='DEMO_%s_%s' % (eid, record['start_at'][:10]),
+                                   store_id=employee['store_id'], employee_id=eid,
+                                   role='senior', status='scheduled'))
     return weekday_shifts, demand, completed
 
 

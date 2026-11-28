@@ -37,6 +37,17 @@ class StoreScenarioTests(unittest.TestCase):
             hours = calculate_weekly_hours(state, employee_id)
             self.assertTrue(all(row['total_hours'] <= limit for row in hours.values()), employee_id)
 
+    def test_login_examples_show_workdays_without_double_counting_hours(self):
+        state = make_store_scenario(with_leave=False)
+        for eid, count, total in [('E1', 5, 34), ('E2', 5, 36)]:
+            shifts = [row for row in state['shifts'] if row['employee_id'] == eid]
+            self.assertEqual(len(shifts), count)
+            hours = calculate_weekly_hours(state, eid)['2026-11-23']
+            self.assertEqual(hours['total_hours'], total)
+        gap = dict(store_id='S1', role='senior', missing=1,
+                   start_at='2026-11-28T09:00:00+08:00', end_at='2026-11-28T11:00:00+08:00')
+        self.assertIn('E2', [row['employee_id'] for row in find_candidates(state, gap)['candidates']])
+
     def test_friday_leave_drives_candidate_filter_and_payroll(self):
         state = self.state
         gap, = detect_gaps(state)
