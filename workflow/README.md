@@ -12,7 +12,28 @@
 
 ## 对外契约
 
-建议 api.py 提供 parse_leave_message(message, context)、transition(state, command, engine_api)。解析返回结构化字段、缺失字段和追问；转换返回新的 state 和统一结果，不直接写磁盘。engine_api 由集成层注入，测试时可用 mock，不导入 engine 内部实现。
+`api.py` 提供 `parse_leave_message(message, context)`、`transition(state, command, engine_api)`。解析返回结构化字段、缺失字段和追问；转换返回新的 state 和统一结果，不直接写磁盘。`engine_api` 由集成层注入，测试时可用 mock，不导入 engine 内部实现。
+
+### LLM 配置与调用
+
+`llm_client.py` 提供标准库实现的 OpenAI-compatible `/chat/completions` 客户端。解析器优先使用 `context['model_client']`；未显式注入时，如果配置了 `WORKFLOW_LLM_API_KEY` 或 `OPENAI_API_KEY`，会自动读取环境变量创建客户端。支持的配置包括：
+
+- `WORKFLOW_LLM_API_KEY`（优先）或 `OPENAI_API_KEY`
+- `WORKFLOW_LLM_BASE_URL` 或 `OPENAI_BASE_URL`
+- `WORKFLOW_LLM_MODEL` 或 `OPENAI_MODEL`
+- `WORKFLOW_LLM_TIMEOUT_SECONDS`
+- `WORKFLOW_LLM_MAX_TOKENS`
+
+客户端要求模型只返回 JSON 字段，解析器仍会对员工、日期、时间和缺失字段做二次校验。未配置密钥时不发起网络请求；调用超时、HTTP 错误或非法 JSON 时返回 `NEEDS_INPUT` 和结构化追问；显式设置 `model_required=True` 时返回 `MODEL_UNAVAILABLE`。配置模板见 `.env.example`，真实密钥不能提交到仓库。
+
+PowerShell 示例（在当前终端设置，不写入仓库）：
+
+```powershell
+$env:WORKFLOW_LLM_API_KEY = "your-key"
+$env:WORKFLOW_LLM_BASE_URL = "https://api.openai.com/v1"
+$env:WORKFLOW_LLM_MODEL = "gpt-4o-mini"
+python -c "from workflow.api import parse_leave_message; print(parse_leave_message('小李明早请假', {'today':'2026-11-28', 'employees':[{'id':'E1','name':'小李'}]}))"
+```
 
 批准提案不等于缺口解决。邀请与事件独立维护状态；记录审计日志和当时规则依据。完整契约见 ../shared/CONTRACT.md。
 
