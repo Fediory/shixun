@@ -146,6 +146,15 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(response["code"], "NEEDS_INPUT")
         self.assertTrue(response["questions"])
 
+    def test_required_model_without_configuration_is_unavailable(self):
+        response = parse_leave_message(
+            "小李明早请假",
+            dict(CONTEXT, model_required=True),
+        )
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["code"], "MODEL_UNAVAILABLE")
+        self.assertTrue(response["questions"])
+
     def test_non_zero_minutes_are_rejected_in_integer_hour_demo(self):
         response = parse_leave_message("E1 2026-11-29 07:30-11:00 请假", CONTEXT)
         self.assertFalse(response["ok"])

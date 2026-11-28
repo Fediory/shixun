@@ -75,7 +75,7 @@ def parse_leave_message(message, context=None):
     missing = _missing_required(parsed)
     if missing:
         model_client = _configured_model_client(context)
-        if model_client is not None and context.get("model_required") and isinstance(message, str):
+        if context.get("model_required") and isinstance(message, str):
             return parse_result(
                 False,
                 MODEL_UNAVAILABLE,
