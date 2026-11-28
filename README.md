@@ -27,6 +27,14 @@ python -m streamlit run ui/streamlit_app.py
 
 看板默认从 SQLite 加载初始排班，在每个浏览器会话中维护演示状态，外部模型调用关闭。演示状态在退出、重置或进程重启时清除。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
 
+## 线上部署与维护
+
+在线演示首选 [Streamlit Community Cloud](https://share.streamlit.io/)。选择 GitHub 仓库 Fediory/shixun、分支 main、入口 ui/streamlit_app.py，Advanced settings 选 Python 3.12。依赖固定在 ui/requirements.txt。部署可使用模拟模式，无需设置模型密钥。部署完成后检查应用可匿名打开，再把实际 HTTPS 地址写入网站仓库的 project/shixun/deployment.json。
+
+网站入口位于 https://fediory.com/project/shixun/ 。看板由 ui/ 维护，业务状态与接口由 top_level.py、workflow/ 和 engine/ 维护。前端与业务改动在本仓库联调后发布，GitHub Pages 入口与应用分开更新。
+
+目前演示以 SQLite 只读快照初始化，每个访客的操作保存在自己的会话，服务重启后恢复初始数据。公开演示仅放模拟数据。团队若需要保存真实排班或共用审批记录，可在增加登录和角色权限后再接共享数据库。
+
 ## 快速开始
 
 在项目目录执行：
