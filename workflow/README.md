@@ -14,6 +14,10 @@
 
 建议 api.py 提供 parse_leave_message(message, context)、transition(state, command, engine_api)。解析返回结构化字段、缺失字段和追问；转换返回新的 state 和统一结果，不直接写磁盘。engine_api 由集成层注入，测试时可用 mock，不导入 engine 内部实现。
 
+`parse_leave_message` 已调用 DeepSeek。`context` 提供 `today` 和 `employees`（只需 `id`、`name`）。模型只负责提议字段；姓名必须出现在原文中，明确日期和整点时段以原文为准。缺字段返回 `NEEDS_INPUT` 并追问。密钥缺失、超时或返回无法解析时返回 `MODEL_UNAVAILABLE`，不补造员工、日期或时间。有限格式仍可由规则解析。`draft_invitation` 生成邀请文案，模型改写人选或调用失败时使用固定模板。
+
+密钥放在环境变量或仓库根目录 `.env`（可从 `.env.example` 复制）。使用 `DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`（默认 `https://api.deepseek.com`）、`DEEPSEEK_MODEL`（默认 `deepseek-flash`）和 `DEEPSEEK_TIMEOUT`。不要提交密钥。本目录只用 Python 标准库。
+
 批准提案不等于缺口解决。邀请与事件独立维护状态；记录审计日志和当时规则依据。完整契约见 ../shared/CONTRACT.md。
 
 ## 独立开发

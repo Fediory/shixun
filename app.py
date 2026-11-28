@@ -3,8 +3,11 @@ import argparse
 import copy
 import json
 import re
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from workflow.api import draft_invitation, parse_leave_message
 
 STATE = Path(__file__).parent / 'data' / 'state.json'
 
@@ -157,6 +160,40 @@ def parse_message(s, text, now):
     return matches[0], day, int(time.group(1)), int(time.group(2))
 
 
+def apply_message(s, text, today, client=None):
+    """Parse a leave message with DeepSeek, then let the rule engine validate it."""
+    parsed = parse_leave_message(text, {
+        'today': today,
+        'employees': [{'id': e['id'], 'name': e['name']} for e in s['employees']],
+    }, client=client)
+    if parsed['code'] != 'OK':
+        raise ValueError(' '.join([parsed['message']] + parsed['questions']))
+    if parsed.get('warning'):
+        print(parsed['warning'], file=sys.stderr)
+    fields = parsed['fields']
+    before = {ev['id'] for ev in s['events']}
+    leave(s, fields['employee_id'], fields['date'], fields['start_hour'], fields['end_hour'])
+    log(s, '消息解析来源：%s' % ('DeepSeek' if parsed['source'] == 'model' else '有限格式规则'))
+    if fields.get('reason'):
+        log(s, '请假原因：%s' % fields['reason'])
+    for ev in s['events']:
+        if ev['id'] not in before:
+            ev['source_message'] = text
+            ev['parse_source'] = parsed['source']
+            if fields.get('reason'):
+                ev['reason'] = fields['reason']
+            if ev.get('candidate'):
+                role = '持证资深咖啡师' if ev['gap']['role'] == 'senior' else '兼职'
+                ev['invitation_text'] = draft_invitation({
+                    'absent_name': employee(s, ev['absent'])['name'],
+                    'candidate_name': employee(s, ev['candidate'])['name'],
+                    'date': ev['gap']['date'], 'start_hour': ev['gap']['start'],
+                    'end_hour': ev['gap']['end'], 'role': role,
+                    'reason': fields.get('reason') or '',
+                }, client=client)
+    return parsed
+
+
 def show(s):
     print('\n=== 咖啡店动态排班（模拟规则，金额单位：元）===')
     print('高峰：2026-11-29 7—11；最低配置：1 名持证资深 + 2 名兼职；周工时上限 40')
@@ -169,6 +206,12 @@ def show(s):
     print('\n未解决的逐小时缺口：', json.dumps(coverage(s), ensure_ascii=False))
     for ev in s['events']:
         print('\n%s %s：%s；当前候选：%s' % (ev['id'], ev['status'], ev['gap'], ev['candidate']))
+        if ev.get('reason'):
+            print('请假原因：', ev['reason'])
+        if ev.get('parse_source'):
+            print('解析来源：', 'DeepSeek' if ev['parse_source'] == 'model' else '有限格式规则')
+        if ev.get('invitation_text'):
+            print('邀请文案：', ev['invitation_text'])
         print('排序依据：补班成本 → 周总工时 → 员工 ID')
         print('候选：', ev['ranking'])
         for x in ev['excluded']:
@@ -198,7 +241,7 @@ def main():
     sub.add_parser('show', help='查看排班、成本、候选与日志')
     a = sub.add_parser('leave')
     a.add_argument('employee'); a.add_argument('date'); a.add_argument('start', type=int); a.add_argument('end', type=int)
-    a = sub.add_parser('message', help='有限格式的规则解析，不调用大模型')
+    a = sub.add_parser('message', help='自然语言请假；配置 DEEPSEEK_API_KEY 后调用 DeepSeek，否则使用有限格式')
     a.add_argument('text'); a.add_argument('--today', default=datetime.now().strftime('%Y-%m-%d'))
     a = sub.add_parser('reply')
     a.add_argument('event'); a.add_argument('employee'); a.add_argument('answer', choices=['yes', 'no']); a.add_argument('--reason', default='')
@@ -210,7 +253,7 @@ def main():
         if args.command == 'leave':
             leave(s, args.employee, args.date, args.start, args.end)
         elif args.command == 'message':
-            leave(s, *parse_message(s, args.text, args.today))
+            apply_message(s, args.text, args.today)
         elif args.command == 'reply':
             reply(s, args.event, args.employee, args.answer, args.reason)
         elif args.command == 'approve':
@@ -227,7 +270,6 @@ def main():
 
 
 if __name__ == '__main__':
-    import sys
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')
