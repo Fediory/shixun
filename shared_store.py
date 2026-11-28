@@ -101,6 +101,14 @@ class SharedScheduleStore:
                 "SELECT document FROM shixun_workspace WHERE id = 1").fetchone())
             return json.loads(raw)
 
+    def read_if_changed(self, known_revision=None):
+        with self._transaction() as conn:
+            raw, = self._required(conn.execute(
+                "SELECT CASE WHEN revision = %s THEN NULL ELSE document END "
+                "FROM shixun_workspace WHERE id = 1" % self._param, (known_revision,)
+            ).fetchone())
+            return json.loads(raw) if raw is not None else None
+
     def _save(self, conn, document):
         conn.execute("UPDATE shixun_workspace SET revision = %s, document = %s WHERE id = 1"
                      % (self._param, self._param),
