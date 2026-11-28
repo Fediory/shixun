@@ -1,5 +1,6 @@
 """Local demo entry points shared by the dashboard and integration tests."""
 
+from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
 from threading import RLock
@@ -74,6 +75,23 @@ def _hours(row):
     return (end - start).total_seconds() / 3600
 
 
+def _daily_payroll(state, store_id):
+    by_day = defaultdict(list)
+    for window in state["rules"]["coverage_requirements"]:
+        if window["store_id"] == store_id:
+            by_day[window["start_at"][:10]].append(window)
+    result = {}
+    for day, windows in sorted(by_day.items()):
+        ordered = sorted(windows, key=lambda row: row["start_at"])
+        scope = dict(store_id=store_id, start_at=ordered[0]["start_at"],
+                     end_at=max(row["end_at"] for row in ordered))
+        snapshot = dict(state, snapshots=dict(state["snapshots"], scope=scope))
+        result[day] = dict(scope=dict(scope, periods=[
+            {key: row[key] for key in ("start_at", "end_at")} for row in ordered
+        ]), metrics=engine.calculate_metrics(snapshot))
+    return result
+
+
 def _projection(state, history):
     scope = state["snapshots"]["scope"]
     employees = {row["id"]: row for row in state["employees"]}
@@ -85,7 +103,9 @@ def _projection(state, history):
             ranked = engine.find_candidates(state, dict(event["gap"], allow_cross_store=True))
             event["transfer_candidates"] = [row["employee_id"] for row in ranked["candidates"]
                                             if row["requires_transfer"]]
+    daily = _daily_payroll(state, scope["store_id"])
     return dict(
+        schedule_dates=list(daily), payroll_by_date=daily,
         demo_date=scope["start_at"][:10], scenario=state["scenario"],
         manager_store_id=scope["store_id"], payroll_scope=scope,
         employees=state["employees"], stores=state["stores"], schedule=schedule,
@@ -139,10 +159,13 @@ class LocalDemoClient:
             new_orders = state.get("change_orders", [])[len(previous.get("change_orders", [])):]
             for order in new_orders:
                 event = next(row for row in view["events"] if row["id"] == order["event_id"])
+                scope = {key: event[key] for key in ("store_id", "start_at", "end_at")}
+                scoped_state = dict(state, snapshots=dict(state["snapshots"], scope=scope))
                 order.update(
-                    original_schedule=_scope_rows(state["snapshots"]["original"], view["payroll_scope"]),
-                    final_schedule=_scope_rows(view["schedule"], view["payroll_scope"]),
-                    metrics=view["metrics"], rule_version=state["rules"]["version"], ranking=[],
+                    original_schedule=_scope_rows(state["snapshots"]["original"], scope),
+                    final_schedule=_scope_rows(view["schedule"], scope),
+                    metrics=engine.calculate_metrics(scoped_state),
+                    rule_version=state["rules"]["version"], ranking=[],
                     ranking_cents=[dict(employee=row["employee_id"], cost=row["cost"],
                                         weekly_hours=row["weekly_hours"]) for row in event.get("ranking", [])],
                     exclusions=event["exclusions"],

@@ -21,6 +21,11 @@ class OfflineIntegrationTests(unittest.TestCase):
         initial = self.client.get_dashboard_state()
         self.assertEqual(len(initial["data"]["employees"]), 400)
         self.assertEqual(initial["data"]["gaps"], [])
+        self.assertEqual(initial["data"]["schedule_dates"], ["2026-11-28", "2026-11-29", "2026-11-30"])
+        daily = initial["data"]["payroll_by_date"]
+        self.assertEqual(len(daily["2026-11-29"]["scope"]["periods"]), 3)
+        self.assertGreater(daily["2026-11-28"]["metrics"]["final"]["cost"],
+                           initial["data"]["metrics"]["final"]["cost"])
         first = self._leave(initial["version"])
         self.assertTrue(first["ok"], first["message"])
         gap, = first["data"]["gaps"]
@@ -39,6 +44,9 @@ class OfflineIntegrationTests(unittest.TestCase):
         metrics = complete["data"]["metrics"]
         self.assertEqual(metrics, order["metrics"])
         self.assertEqual(metrics["replacement_increment"], 13200)
+        daily = complete["data"]["payroll_by_date"]
+        self.assertEqual(daily["2026-11-28"]["metrics"]["replacement_increment"], 13200)
+        self.assertEqual(daily["2026-11-29"]["metrics"]["replacement_increment"], 0)
         self.assertEqual(metrics["change_from_original"], -2800)
         self.assertEqual(self._reply(second, "yes"), complete)
 
