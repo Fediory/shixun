@@ -78,7 +78,7 @@ python -m unittest discover -s ui/tests -v
 
 ## API 与模型选择
 
-登录页及工作台侧栏显示「当前智能体模型」，可从 API 返回的模型目录切换。选择会在当前浏览器会话中保留，退出并切换员工/店长身份也会保留；下一次智能体任务使用新模型。已保存的评估保留当时的模型与调用记录。
+登录页及工作台侧栏显示「当前智能体模型」，默认显示配置中的模型。点击「刷新模型列表」后可从 API 返回的目录切换。选择会在当前浏览器会话中保留，退出并切换员工/店长身份也会保留；下一次智能体任务使用新模型。普通请假表单、回复和审批使用规则处理，候选模型评估需主动触发。已保存的评估保留当时的模型与调用记录。
 
 服务端优先使用 `WORKFLOW_LLM_API_KEY`、`WORKFLOW_LLM_BASE_URL`、`WORKFLOW_LLM_MODEL`；也兼容 OPENAI / DEEPSEEK 对应配置。`WORKFLOW_LLM_WIRE_API` 选择 `responses` 或 `chat`。可放入环境变量或未跟踪的 `.streamlit/secrets.toml`。
 

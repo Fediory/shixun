@@ -7,6 +7,7 @@ from threading import RLock
 
 from engine import api as engine
 from engine.database import load_demo_state
+from engine.roster_history import historical_shifts, restore_workspace_week
 from workflow.api import transition
 from workflow.contracts import INVALID_INPUT, OK, VERSION_CONFLICT, result
 
@@ -75,7 +76,7 @@ def _hours(row):
     return (end - start).total_seconds() / 3600
 
 
-def _daily_payroll(state, store_id):
+def _daily_payroll(state, store_id, historical):
     by_day = defaultdict(list)
     for window in state["rules"]["coverage_requirements"]:
         if window["store_id"] == store_id:
@@ -89,7 +90,16 @@ def _daily_payroll(state, store_id):
         result[day] = dict(scope=dict(scope, periods=[
             {key: row[key] for key in ("start_at", "end_at")} for row in ordered
         ]), metrics=engine.calculate_metrics(snapshot))
-    return result
+    completed_by_day = defaultdict(list)
+    for row in historical:
+        completed_by_day[row["start_at"][:10]].append(dict(row, status="confirmed"))
+    for day in state.get("historical_roster_dates", []):
+        rows = completed_by_day[day]
+        # Historical totals are based on completed work, separate from plan and leaves.
+        snapshot = dict(original=rows, after_leave=rows)
+        metrics = engine.calculate_metrics(dict(state, shifts=rows, leaves=[], snapshots=snapshot))
+        result[day] = dict(historical=True, metrics=metrics)
+    return dict(sorted(result.items()))
 
 
 def _projection(state, history):
@@ -103,12 +113,14 @@ def _projection(state, history):
             ranked = engine.find_candidates(state, dict(event["gap"], allow_cross_store=True))
             event["transfer_candidates"] = [row["employee_id"] for row in ranked["candidates"]
                                             if row["requires_transfer"]]
-    daily = _daily_payroll(state, scope["store_id"])
+    completed = historical_shifts(state, scope["store_id"])
+    daily = _daily_payroll(state, scope["store_id"], completed)
     return dict(
         schedule_dates=list(daily), payroll_by_date=daily,
         demo_date=scope["start_at"][:10], demo_leave_scope=scope, scenario=state["scenario"],
         manager_store_id=scope["store_id"], payroll_scope=scope,
         employees=state["employees"], stores=state["stores"], schedule=schedule,
+        historical_schedule=completed,
         gaps=[row for row in engine.detect_gaps(state) if row["store_id"] == scope["store_id"]],
         events=events, invitations=state["invitations"], approvals=state["approvals"],
         metrics=state.get("metrics") or engine.calculate_metrics(state),
@@ -119,7 +131,9 @@ def _projection(state, history):
 def _preview_state(state):
     fields = ("employees", "stores", "shifts", "worked_time", "leaves", "rules", "snapshots",
               "version", "as_of", "events", "invitations")
-    return deepcopy(dict({key: state[key] for key in fields}, employee_checkins=state.get("employee_checkins", {})))
+    return deepcopy(dict({key: state[key] for key in fields},
+                         historical_schedule=historical_shifts(state),
+                         employee_checkins=state.get("employee_checkins", {})))
 
 
 class LocalDemoClient:
@@ -267,7 +281,7 @@ class SharedScheduleClient(LocalDemoClient):
         self._store = store
 
     def _initialize(self):
-        self._store.initialize(lambda: _seed("normal"))
+        self._store.initialize(lambda: _seed("normal"), restore_workspace_week)
 
     def get_revision(self):
         self._initialize()

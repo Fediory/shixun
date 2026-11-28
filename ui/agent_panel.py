@@ -45,15 +45,17 @@ def show_model_selector(location="login"):
         return
     fingerprint = sha256((model.config.base_url + model.config.api_key).encode()).hexdigest()
     if st.session_state.get("agent_catalog_key") != fingerprint:
+        st.session_state.agent_models = [model.config.model]
+        st.session_state.agent_catalog_key = fingerprint
+    if st.button("刷新模型列表", key=f"refresh_agent_catalog_{location}"):
         try:
             available = model.list_models()
             excluded = ("image", "tts", "audio", "realtime", "embedding", "rerank", "speech", "search")
             choices = [name for name in available if name.startswith(("gpt-", "deepseek-", "claude-", "gemini-", "qwen", "glm-", "kimi-"))
                        and not any(word in name.lower() for word in excluded)]
             st.session_state.agent_models = list(dict.fromkeys([model.config.model, *choices]))
-            st.session_state.agent_catalog_key = fingerprint
         except Exception:
-            st.session_state.agent_models = [model.config.model]
+            st.warning("暂时无法获取模型列表，仍可使用已配置的模型。")
     choices = st.session_state.get("agent_models", [model.config.model])
     selected = st.session_state.get("selected_agent_model", model.config.model)
     if selected not in choices:
@@ -62,7 +64,7 @@ def show_model_selector(location="login"):
     st.selectbox("当前智能体模型", choices, index=choices.index(selected), key=key,
                  on_change=select_model, args=(key,))
     st.session_state.selected_agent_model = st.session_state[key]
-    st.caption("API 已配置 · 请假、候选评估和补班协商使用所选模型")
+    st.caption("智能体操作使用所选模型，普通表单提交由规则处理。")
 
 
 def show_review(review, names, key):

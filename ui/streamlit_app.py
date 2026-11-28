@@ -26,6 +26,7 @@ ROLES = {
     "part_time": "兼职",
     "intern": "实习生",
     "service": "门店服务",
+    "historical_work": "历史出勤",
 }
 ACTIVE_STATUSES = ("negotiating", "pending_approval", "pending_transfer", "unresolved")
 STATES = {
@@ -75,15 +76,8 @@ def get_client():
 def save_action_result(method, version, *args, **kwargs):
     try:
         response = method(uuid4().hex, *args, expected_version=version, **kwargs)
-        owner = getattr(method, "__self__", None)
-        client = owner.client if isinstance(owner, EmployeeClient) else owner
-        if response.get("ok") and isinstance(client, top_level.LocalDemoClient):
-            from ui.agent_panel import agent_model
-
-            results = client.refresh_agent_rankings(agent_model())
-            if any(not item["ok"] for item in results):
-                response["message"] += " 候选评估期间班表有更新，可在待处理事项重新评估。"
-            elif method.__name__ == "submit_leave_event":
+        if response.get("ok"):
+            if method.__name__ == "submit_leave_event":
                 response["message"] = "请假已提交，补班事项已同步到店长工作台。"
             elif method.__name__ in ("reply_to_invitation", "handle_candidate_reply"):
                 response["message"] = "回复已记录，班表和剩余补班事项已更新。"
@@ -237,15 +231,15 @@ def timeline(schedule, gaps, names, date, active_events=(), *, periods=()):
     )
 
 
-def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview=False):
+def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview=False, historical=False):
     """Use paid time in the displayed scope, independent of weekly hours."""
     current = metrics.get("final", {})
     cost = current.get("cost")
     if cost is None:
         return
 
-    st.subheader("试排工资" if preview else "计划出勤工资")
-    total_label = "试排合计" if preview else "当前班表合计"
+    st.subheader("历史出勤费用" if historical else "试排工资" if preview else "计划出勤工资")
+    total_label = "已完成出勤合计" if historical else "试排合计" if preview else "当前班表合计"
     st.markdown(f"**{total_label} {money(cost)}**")
     if scope:
         day = scope["start_at"][:10]
@@ -253,7 +247,8 @@ def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview
         windows = "、".join(period(row) for row in scope.get("periods", [scope]))
         st.caption(f"{location}{day} · {windows} · 按时薪和计划出勤时长计算")
     with st.expander("工资怎么算"):
-        st.caption("每人小计 = 时薪 × 计薪时长。请假时段从计薪时长中扣除。")
+        st.caption("按已完成的工时与员工时薪计算。" if historical else
+                   "每人小计 = 时薪 × 计薪时长。请假时段从计薪时长中扣除。")
         field = "hours_by_employee" if engine else "paid_hours_by_employee"
         hours = current.get(field)
         if hours is not None:
@@ -273,6 +268,8 @@ def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview
                 st.html(table(("员工", "时薪", "计薪时长", "小计"), rows, "payroll-table"))
             else:
                 st.write("这个时段暂无计薪班次。")
+        if historical:
+            return
         st.html(table(("排班阶段", "计划出勤工资"), [
             ("试排后" if preview and stage == "final" else label, money(metrics[stage]["cost"]))
             for stage, label in STAGES if "cost" in metrics.get(stage, {})
@@ -841,6 +838,8 @@ def show_employee_workspace(client, response, employee_id):
         return
     state = None if isinstance(client, MockClient) else client.get_preview_state()
     schedule = data["schedule"] if state is None else state["shifts"]
+    completed = data.get("historical_schedule", []) if state is None else state.get("historical_schedule", [])
+    own_history = [row for row in completed if row["employee_id"] == employee_id]
     own_shifts = [row for row in schedule if row["employee_id"] == employee_id
                   and row.get("status", "scheduled") in ("scheduled", "confirmed", "in_progress")]
     days = tuple(sorted(set(data.get("schedule_dates", []))
@@ -861,6 +860,8 @@ def show_employee_workspace(client, response, employee_id):
         show_model_selector("employee")
         st.button("退出登录", width="stretch", on_click=logout)
         st.button("刷新班表", width="stretch")
+    days, day = select_roster_week(days, day, "employee_roster_week")
+    historical = data.get("payroll_by_date", {}).get(day, {}).get("historical", False)
     st.title(f"{employee['name']}的工作台")
     st.caption(f"{store_name} · {day_label(day)}")
     show_feedback()
@@ -871,10 +872,14 @@ def show_employee_workspace(client, response, employee_id):
     st.subheader("我的一周班表")
     scopes = {day: {"scope": row["scope"]} for day, row in data.get("payroll_by_date", {}).items()
               if row.get("scope")}
-    personal = dict(data, employees=[employee], schedule=own_shifts, gaps=[], payroll_by_date=scopes)
+    personal = dict(data, employees=[employee], schedule=own_shifts, historical_schedule=own_history,
+                    gaps=[], payroll_by_date=scopes)
     show_week_chart(personal, days, None)
     show_week_selector(days, day)
-    show_employee_work(employee_id, day, personal, state)
+    if historical:
+        st.caption("该日显示已完成出勤，只读。")
+    else:
+        show_employee_work(employee_id, day, personal, state)
     if state is not None:
         from engine.api import calculate_weekly_hours
 
@@ -883,18 +888,19 @@ def show_employee_workspace(client, response, employee_id):
         hours = calculate_weekly_hours(state, employee_id).get(monday, {})
         st.caption(f"已完成 {hours.get('completed_hours', 0):g} 小时 · "
                    f"当前排班 {hours.get('scheduled_hours', 0):g} 小时。班表金额按计划出勤和时薪计算。")
-    leave_mode = st.radio("请假方式", ("填写请假单", "用一句话请假"), horizontal=True) if state is not None else "填写请假单"
-    if leave_mode == "用一句话请假":
-        from ui.agent_panel import employee_leave_chat
+    if not historical:
+        leave_mode = st.radio("请假方式", ("填写请假单", "用一句话请假"), horizontal=True) if state is not None else "填写请假单"
+        if leave_mode == "用一句话请假":
+            from ui.agent_panel import employee_leave_chat
 
-        employee_leave_chat(client, state, employee_id, day, save_action_result)
-    else:
-        show_leave_form(EmployeeClient(client, employee_id), version, personal,
-                        {employee_id: employee["name"]}, day, state, expanded=True, employee_id=employee_id)
-    if state is not None:
-        from ui.agent_panel import employee_checkin
+            employee_leave_chat(client, state, employee_id, day, save_action_result)
+        else:
+            show_leave_form(EmployeeClient(client, employee_id), version, personal,
+                            {employee_id: employee["name"]}, day, state, expanded=True, employee_id=employee_id)
+        if state is not None:
+            from ui.agent_panel import employee_checkin
 
-        employee_checkin(client, state, employee_id, day, save_action_result)
+            employee_checkin(client, state, employee_id, day, save_action_result)
     st.subheader("我的请假记录")
     events = [event for event in data.get("events", []) if event["employee_id"] == employee_id]
     if not events:
@@ -936,6 +942,26 @@ def switch_schedule_day():
     st.session_state.pop("feedback", None)
 
 
+def select_roster_week(days, selected_day, key):
+    weeks = {}
+    for day in days:
+        date = calendar_date.fromisoformat(day)
+        monday = (date - timedelta(days=date.weekday())).isoformat()
+        weeks.setdefault(monday, []).append(day)
+    if len(weeks) < 2:
+        return days, selected_day
+    keys = list(weeks)
+    current = next((week for week, dates in weeks.items() if selected_day in dates), keys[0])
+    week = st.selectbox("班表周次", keys, index=keys.index(current), key=key,
+                        format_func=lambda value: f"{value} 起")
+    selected = tuple(weeks[week])
+    if selected_day not in selected:
+        selected_day = selected[0]
+        st.session_state.schedule_day = selected_day
+        st.session_state.pop("roster_date", None)
+    return selected, selected_day
+
+
 def show_week_selector(days, selected_day):
     with st.container(key="week_picker"):
         st.radio(
@@ -946,6 +972,14 @@ def show_week_selector(days, selected_day):
 
 
 def show_schedule(data, client, version, names, day, active, store_name):
+    if data.get("historical_day"):
+        st.subheader("历史出勤")
+        st.caption("由已完成工时恢复。当天没有可编辑的计划班次。")
+        timeline(data.get("historical_schedule", []), [], names, day)
+        if data.get("metrics"):
+            show_payroll(data["metrics"], data.get("employees", []), None, store_name,
+                         engine=True, historical=True)
+        return
     shifts = data.get("schedule", [])
     gaps = [gap for gap in data.get("gaps", []) if gap["start_at"].startswith(day)]
     has_shifts = any(row["start_at"].startswith(day) for row in shifts)
@@ -992,12 +1026,15 @@ def show_schedule(data, client, version, names, day, active, store_name):
 
 
 def show_week_chart(data, days, store_id):
-    schedule = [row for row in data.get("schedule", [])
-                if not store_id or row.get("store_id") == store_id]
-    gaps = [row for row in data.get("gaps", [])
-            if not store_id or row.get("store_id") == store_id]
+    schedule = [row for row in data.get("schedule", []) + data.get("historical_schedule", [])
+                if row["start_at"][:10] in days and (not store_id or row.get("store_id") == store_id)]
+    gaps = [row for row in data.get("gaps", []) if row["start_at"][:10] in days
+            and (not store_id or row.get("store_id") == store_id)]
     payroll = data.get("payroll_by_date", {})
-    intervals = schedule + gaps + [row["scope"] for row in payroll.values() if row.get("scope")]
+    intervals = schedule + gaps + [payroll[day]["scope"] for day in days
+                                   if payroll.get(day, {}).get("scope")]
+    if any(row.get("role") == "historical_work" for row in schedule):
+        st.caption("过去日期显示已完成出勤。未来日期显示计划班次。")
     if not intervals:
         st.info("这周暂无班表。")
         return
@@ -1192,10 +1229,12 @@ def main():
     if date not in days:
         st.session_state.pop("schedule_day", None)
         date = default_day
+    days, date = select_roster_week(days, date, "manager_roster_week")
     schedule_open = st.session_state.get("show_schedule", False)
     if "payroll_by_date" in data:
         payroll = data["payroll_by_date"].get(date, {})
-        data = dict(data, metrics=payroll.get("metrics"), payroll_scope=payroll.get("scope"))
+        data = dict(data, metrics=payroll.get("metrics"), payroll_scope=payroll.get("scope"),
+                    historical_day=payroll.get("historical", False))
     names = {row["id"]: row["name"] for row in data.get("employees", [])}
     scenario = data.get("scenario")
     store_id = data.get("manager_store_id")

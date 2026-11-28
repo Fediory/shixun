@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from shared_store import SharedScheduleStore
-from top_level import SharedScheduleClient
+from top_level import LocalDemoClient, SharedScheduleClient
 
 
 def leave(client, request_id, version):
@@ -56,6 +58,58 @@ class SharedStoreTests(TestCase):
             self.assertEqual(current["data"]["metrics"]["replacement_increment"], 6000)
             self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
             self.assertEqual(reopened.get_revision(), 2)
+
+    def test_legacy_workspace_restores_history_without_replacing_user_data(self):
+        former = LocalDemoClient()
+        self.assertTrue(leave(former, "existing-leave", 0)["ok"])
+        old = deepcopy(former._state)
+        # Simulate a workspace initialized when the sample only provided Sat–Mon.
+        start = "2026-11-28"
+        for key in ("shifts", "schedule"):
+            old[key] = [row for row in old[key] if row["start_at"][:10] >= start]
+        for key in ("original", "after_leave"):
+            old["snapshots"][key] = [row for row in old["snapshots"][key] if row["start_at"][:10] >= start]
+        rules = old["rules"]
+        rules["coverage_requirements"] = [
+            row for row in rules["coverage_requirements"] if row["start_at"][:10] >= start
+        ]
+        window = next(row for row in rules["coverage_requirements"] if row["store_id"] == "S1")
+        def monday(row):
+            return dict(row, **{key: (datetime.fromisoformat(row[key]) + timedelta(days=2)).isoformat()
+                                for key in ("start_at", "end_at")})
+        rules["coverage_requirements"].append(monday(window))
+        future = dict(monday(old["shifts"][0]), id="old-monday", store_id="S1")
+        old["shifts"].append(future)
+        old["schedule"].append(future)
+
+        store = self.client()._store
+        store.initialize(lambda: deepcopy(old))
+        def add_history(document):
+            document["state"]["version"] += 1
+            document["history"] = deepcopy(former._history)
+            return document, None
+        store.update(add_history)
+        before = store.read()
+
+        reopened = self.client()
+        dashboard = reopened.get_dashboard_state()
+        document = reopened._store.read()
+        restored = document["state"]["historical_roster_dates"]
+        expected = ["2026-11-%d" % day for day in range(23, 28)]
+        self.assertEqual(restored, expected)
+        self.assertEqual(dashboard["data"]["schedule_dates"],
+                         expected + ["2026-11-28", "2026-11-29", "2026-11-30"])
+        self.assertEqual(document["history"], before["history"])
+        state = document["state"]
+        self.assertEqual(state["version"], before["state"]["version"] + 1)
+        self.assertEqual({key: value for key, value in state.items()
+                          if key not in ("version", "historical_roster_dates")},
+                         {key: value for key, value in before["state"].items() if key != "version"})
+        self.assertTrue(dashboard["data"]["payroll_by_date"][expected[0]]["historical"])
+        self.assertTrue(dashboard["data"]["historical_schedule"])
+        self.assertIn("old-monday", {row["id"] for row in dashboard["data"]["schedule"]})
+        self.assertFalse(any(row["role"] == "historical_work" for row in state["shifts"]))
+        self.assertEqual(self.client().get_revision(), state["version"])
 
     def test_simultaneous_writers_do_not_overwrite_or_duplicate(self):
         first, second = self.client(), self.client()

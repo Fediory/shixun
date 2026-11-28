@@ -48,7 +48,7 @@ class SharedScheduleStore:
         except self._connection_errors:
             raise StoreUnavailable("共享数据库暂不可用，请稍后重试。") from None
 
-    def initialize(self, seed):
+    def initialize(self, seed, upgrade=None):
         if self._ready:
             return
         with self._init_lock:
@@ -63,11 +63,21 @@ class SharedScheduleStore:
                     revision BIGINT NOT NULL CHECK (revision >= 0),
                     document TEXT NOT NULL
                 )""")
-                if conn.execute("SELECT 1 FROM shixun_workspace WHERE id = 1").fetchone() is None:
+                query = "SELECT revision, document FROM shixun_workspace WHERE id = 1"
+                if self._database_url:
+                    query += " FOR UPDATE"
+                current = conn.execute(query).fetchone()
+                if current is None:
                     document = dict(state=seed(), history=[])
                     conn.execute("INSERT INTO shixun_workspace (id, revision, document) VALUES (1, %s, %s)"
                                  % (self._param, self._param),
                                  (document["state"]["version"], self._encode(document)))
+                elif upgrade is not None:
+                    revision, raw = current
+                    document = json.loads(raw)
+                    if upgrade(document["state"]):
+                        document["state"]["version"] = revision + 1
+                        self._save(conn, document)
             self._ready = True
 
     @staticmethod
@@ -91,6 +101,11 @@ class SharedScheduleStore:
                 "SELECT document FROM shixun_workspace WHERE id = 1").fetchone())
             return json.loads(raw)
 
+    def _save(self, conn, document):
+        conn.execute("UPDATE shixun_workspace SET revision = %s, document = %s WHERE id = 1"
+                     % (self._param, self._param),
+                     (document["state"]["version"], self._encode(document)))
+
     def update(self, operation):
         """Read the latest state under a lock, apply once, and commit atomically."""
         with self._transaction(write=True) as conn:
@@ -103,7 +118,5 @@ class SharedScheduleStore:
             if next_revision != revision:
                 if next_revision != revision + 1:
                     raise ValueError("Shared schedule revision must advance exactly once")
-                conn.execute("UPDATE shixun_workspace SET revision = %s, document = %s WHERE id = 1"
-                             % (self._param, self._param),
-                             (next_revision, self._encode(document)))
+                self._save(conn, document)
         return response
