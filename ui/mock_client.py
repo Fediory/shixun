@@ -1,14 +1,13 @@
 """Session-local demonstration of the public top_level contract."""
 from copy import deepcopy
-from datetime import date as calendar_date, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date as calendar_date, datetime, timedelta, timezone
 
 import app as legacy
 
 DATE = "2026-11-29"
 WEEK = tuple((calendar_date.fromisoformat(DATE) - timedelta(days=offset)).isoformat()
              for offset in range(6, -1, -1))
-TZ = ZoneInfo("Asia/Shanghai")
+TZ = timezone(timedelta(hours=8))
 WEEKEND_PERIODS = ((7, 9), (9, 11), (11, 14), (14, 16), (16, 21))
 WEEKDAY_PERIODS = ((7, 13), (13, 19))
 DEMO_NAMES = ("林小满", "周拿铁", "陈泡泡", "赵不熬", "叶豆豆", "吴奶盖", "郑半糖", "宋小焙")
@@ -236,6 +235,11 @@ class MockClient:
                 gaps.extend(legacy.coverage(day_state))
         return dict(
             demo_date=DATE, schedule_dates=WEEK, scenario=self.scenario, employees=employees, events=events,
+            weekly_hours_by_employee={eid: {
+                (calendar_date.fromisoformat(DATE) - timedelta(days=6)).isoformat(): {
+                    "total_hours": legacy.hours(self.state, eid)
+                }
+            } for eid in (e["id"] for e in self.state["employees"])},
             manager_store_id=MANAGER_STORE_ID, stores=DEMO_STORES,
             payroll_scope=payroll_by_date[DATE]["scope"], payroll_by_date=payroll_by_date,
             schedule=self._schedule(shifts), original_schedule=self._schedule(self.state["original_shifts"]),

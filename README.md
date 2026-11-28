@@ -25,7 +25,7 @@ python -m streamlit run ui/streamlit_app.py
 
 点击「以演示店长登录」，提交默认的 07:30–11:30 请假，可模拟员工回复并查看变更单。选择「无人可用与借调」并重新提交请假，可验证审批、跨店校验及确认入班。
 
-看板默认从 SQLite 加载初始排班，在每个浏览器会话中维护演示状态，外部模型调用关闭。演示状态在退出、重置或进程重启时清除。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
+看板默认从 SQLite 加载初始排班，在每个浏览器会话中维护演示状态。自然语言请假先显示解析响应、登记 JSON 和时间确认；未配置模型密钥时使用本地规则，配置 `WORKFLOW_LLM_API_KEY` 或 `DEEPSEEK_API_KEY` 后会在预览阶段调用模型。演示状态在退出、重置或进程重启时清除。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
 
 ## 线上部署与维护
 
