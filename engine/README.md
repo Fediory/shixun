@@ -53,6 +53,22 @@ proposals = solve_gaps(state, gaps)
 metrics = calculate_metrics(state)
 ```
 
+## SQLite 模拟数据
+
+`engine/data/demo.sqlite3` 是周五晚请假场景的数据库快照，可直接用 SQLite 工具查看。门店、员工、技能与证书、可用时间、排班、已完成工时、请假、岗位需求及班次快照分别存表。规则配置和场景元数据存放在 `scenario_settings`。表定义见 `engine/schema.sql`。
+
+引擎可以直接读取数据库并复用已有接口：
+
+```python
+from engine.api import detect_gaps
+from engine.database import load_demo_state
+
+state = load_demo_state()
+gaps = detect_gaps(state)
+```
+
+从项目根目录运行 `python -m engine.database --output engine/data/demo-copy.sqlite3` 可生成一份新副本。重新生成默认文件用 `python -m engine.database --replace`，会覆盖原文件。数据库用于读取和分发模拟场景，协商、回复和审批的运行状态仍由流程集成负责写入。
+
 ## 独立开发
 
 在 feature/engine 分支开发，测试放 engine/tests/，本地依赖清单放 engine/requirements.txt（需要时创建）。使用自有 fixtures，不能写根目录 data/state.json。公共契约变更先协商，再由集成人修改。
