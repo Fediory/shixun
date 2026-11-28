@@ -12,8 +12,34 @@
 
 ## 对外契约
 
-仅调用根目录 top_level.py 的公开函数；禁止直接修改 JSON、直接调用 app.save 或导入 engine/workflow 私有实现。初期可在本目录创建 mock_client.py 提供符合 shared/CONTRACT.md 的模拟响应。当前 top_level 为契约骨架，会明确返回 NOT_IMPLEMENTED，不代表功能已接通。
+看板的操作通过 top_level.LocalDemoClient 进入本地工作流和引擎，各浏览器会话独立。mock_client.py 提供旧模拟场景，供单独测试界面。
 
 ## 独立开发
 
 在 feature/ui 分支开发，测试放 ui/tests/，按需创建 ui/requirements.txt。页面入口建议 ui/streamlit_app.py；从仓库根目录启动。回放只读取历史快照，不能修改实时业务状态。
+
+## 启动当前看板
+
+从项目根目录运行，Python 3.10 或更新版本：
+
+```bash
+python -m pip install -r ui/requirements.txt
+python -m streamlit run ui/streamlit_app.py
+```
+
+点击「以演示店长登录」。门店总览可切换数据库中 11 月 28 日至 30 日的排班；右上角「查看班表」显示按人、按日的班次与工资汇总。员工名册支持姓名、工号和用工类型筛选，变更单支持下载，事件回放支持按日期查看。
+
+验证补班时，选择 11 月 28 日，登记小李 07:30–11:30 的请假，再依次点击「拒绝补班」和「同意补班」。旧模拟客户端提供 11 月 23 日至 29 日的七日排班，可在周末登记林小满 09:00–11:00 的请假。
+
+默认离线联调，外部模型调用关闭。设置环境变量 `SHIXUN_UI_BACKEND=mock` 并重启可切换到旧的界面模拟客户端。
+
+```bash
+python -m unittest -v
+python -m unittest discover -s ui/tests -v
+```
+
+## 规则引擎联调
+
+本地工作区包含成员 A 的引擎和 SQLite 样例时，演示看板会出现「试排补班」页。默认打开枢纽店 2026-11-28 的样例。可按门店、日期查看班表，选择缺口和候选人，勾选「预览班表和费用」查看重新校验后的班表和三档成本。预览使用内存中的样例，现有演示请假与协商流程可从「门店总览」操作。
+
+在「门店总览」展开「工资怎么算」可查看当前在岗人员的时薪、计薪时长、小计及三阶段工资。试排页通过 `engine.database.load_demo_state()` 读取 SQLite，并使用引擎的统计范围和计薪时长。

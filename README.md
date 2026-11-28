@@ -6,13 +6,47 @@
 - `workflow/`：成员 B，大模型解析、协商、审批与借调。
 - `ui/`：成员 C，Streamlit、场景、导出、回放及扩展测试。
 - `shared/CONTRACT.md`：统一数据与接口契约，由团队指定集成人维护。
-- `top_level.py`：公共接口骨架，当前明确返回 NOT_IMPLEMENTED，后续统一接入业务；现有 CLI 仍可直接运行。
+- `top_level.py`：本地演示接口，连接 SQLite 场景、工作流和引擎。
 
 各成员只修改自己的目录，使用 `feature/engine`、`feature/workflow`、`feature/ui` 等独立分支提交 PR。公共文件改动先协商，由集成人统一合并。每人在自己的 clone 中开发，避免共用同一工作目录切换分支。文件夹是协作边界，不是权限隔离；当前未配置 GitHub 分支保护或目录级访问限制。
 
 各目录 README 包含任务及接口职责；详细约定见 [shared/CONTRACT.md](shared/CONTRACT.md)。
 
 Python 3.7+，仅使用标准库，无需安装依赖。当前为单进程、串行操作的 CLI 基础原型。`message` 在配置 `DEEPSEEK_API_KEY` 后调用 DeepSeek 解析自然语言；未配置或调用失败时，有限格式仍按规则解析，缺字段或无法核对的内容不会被自动补全。尚未接入真实消息渠道。复制 `.env.example` 为 `.env` 后填写密钥。
+
+## 本地看板联调
+
+使用 Python 3.12，在仓库根目录安装界面依赖并启动：
+
+```powershell
+python -m pip install -r ui/requirements.txt
+python -m streamlit run ui/streamlit_app.py
+```
+
+点击「以演示店长登录」，提交默认的 07:30–11:30 请假，可模拟员工回复并查看变更单。选择「无人可用与借调」并重新提交请假，可验证审批、跨店校验及确认入班。
+
+看板默认从 SQLite 加载初始排班，在每个浏览器会话中维护演示状态，外部模型调用关闭。演示状态在退出、重置或进程重启时清除。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
+
+## 线上部署与维护
+
+在线演示首选 [Streamlit Community Cloud](https://share.streamlit.io/)。选择 GitHub 仓库 Fediory/shixun、分支 main、入口 ui/streamlit_app.py，Advanced settings 选 Python 3.12。依赖固定在 ui/requirements.txt。部署可使用模拟模式，无需设置模型密钥。部署完成后检查应用可匿名打开，再把实际 HTTPS 地址写入网站仓库的 project/shixun/deployment.json。
+
+网站入口位于 https://fediory.com/project/shixun/ 。看板由 ui/ 维护，业务状态与接口由 top_level.py、workflow/ 和 engine/ 维护。前端与业务改动在本仓库联调后发布，GitHub Pages 入口与应用分开更新。
+
+### 启用团队共享排班
+
+Streamlit Community Cloud 的本地文件不保证长期保存。给团队部署时，在 PostgreSQL 中准备一个专用数据库，给应用账号建表以及查询、插入、更新的权限。在应用设置的 **Secrets** 中填写：
+
+```toml
+SHIXUN_DATABASE_URL = "postgresql://用户名:密码@主机:5432/数据库名?sslmode=require"
+SHIXUN_TEAM_PASSWORD = "一串仅发给团队成员的强口令"
+```
+
+首次登录会从仓库内的 SQLite 模拟快照初始化一次。以后打开网页、重新部署或重启服务，都会从 PostgreSQL 读取现有排班。提交请假、同意或拒绝补位、审批和变更单会随排班一起写入。页面轮询版本并在有新修改时刷新，提交旧版本会提示重试。共享模式关闭演示重置，数据库不可用时不会写到会话副本。团队口令控制此演示工作台访问，适用于受信任的实训小组。
+
+本地也可设置 `SHIXUN_SQLITE_PATH=data/shared.sqlite3` 和 `SHIXUN_TEAM_PASSWORD`，验证两个浏览器会话共享同一文件。服务器上使用 PostgreSQL，两个数据库选项只设置一个。连接配置可以使用环境变量或未提交的 `.streamlit/secrets.toml`。
+
+未配置共享数据库时，继续提供独立演示会话。当前保存在各浏览器会话内的临时操作不会迁移到共享数据库。
 
 ## 快速开始
 
@@ -59,4 +93,4 @@ python -m unittest -v
 
 ## 后续扩展
 
-`message` 已接入 DeepSeek 提取结构化事件，并由规则代码最终校验。后续扩展包括交互页面、多日期及周边界处理、多人拆班、真实借调审批和数据库并发控制。当前审批仅记录决策，不实现跨店人员入库与借调落实。
+命令行 `message` 已接入 DeepSeek 提取结构化事件，并由规则代码最终校验。网页看板、共享数据库和流程审批见上文。旧命令行审批只记录决定，不会自动完成跨店入班。

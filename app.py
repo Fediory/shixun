@@ -7,7 +7,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from workflow.api import draft_invitation, parse_leave_message
+from workflow.message_parse import draft_invitation, parse_leave_message
 
 STATE = Path(__file__).parent / 'data' / 'state.json'
 

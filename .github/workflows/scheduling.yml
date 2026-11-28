@@ -1,0 +1,47 @@
+name: Scheduling checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: shixun
+          POSTGRES_PASSWORD: testing-only
+          POSTGRES_DB: shixun_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shixun -d shixun_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SHIXUN_TEST_POSTGRES_URL: postgresql://shixun:testing-only@localhost:5432/shixun_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r ui/requirements.txt
+      - run: python -m unittest discover
+      - run: python -m unittest discover -s ui/tests
+      - name: Smoke test the public entrypoint
+        run: |
+          python - <<'PY'
+          from streamlit.testing.v1 import AppTest
+          app = AppTest.from_file("ui/streamlit_app.py", default_timeout=30).run()
+          assert not app.exception, [row.value for row in app.exception]
+          next(button for button in app.button if button.label == "以演示店长登录").click().run()
+          assert not app.exception, [row.value for row in app.exception]
+          assert len(app.session_state["local_client"].get_dashboard_state()["data"]["employees"]) == 400
+          PY

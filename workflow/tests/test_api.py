@@ -3,7 +3,7 @@ import json
 import unittest
 import urllib.error
 
-from workflow.api import draft_invitation, parse_leave_message
+from workflow.message_parse import draft_invitation, parse_leave_message
 from workflow.deepseek import DeepSeekClient, ModelUnavailable
 
 

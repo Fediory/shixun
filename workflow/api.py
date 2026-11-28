@@ -1,340 +1,859 @@
-"""Leave-message parsing. DeepSeek proposes fields; code accepts only grounded ones."""
+"""Member B workflow API and state transitions.
 
+The workflow layer owns parsing and business state transitions, but it does
+not own persistence. A caller passes an in-memory state and an injected
+engine implementation; this module returns a new state and a stable result
+envelope.
+"""
+
+import copy
+import hashlib
 import json
 import re
 from datetime import datetime, timedelta
 
-from .deepseek import DeepSeekClient, ModelUnavailable
-
-_PARSE_SYSTEM = (
-    '你是咖啡店排班系统的请假解析器。只根据用户消息和给定的 today、员工名单抽取字段，'
-    '不能补充消息里没有的员工、日期或时间。无法确定时填 null。'
-    '今天、明天、后天、下周等相对日期必须按 today 换算成 YYYY-MM-DD，不要使用你自己的当前日期。'
-    '小时使用 0 到 24 的整数；消息里出现“半”或非零分钟时，start_hour 和 end_hour 都填 null。'
-    'reason 只能摘录消息中的原因。只输出一个 JSON 对象，字段为 '
-    'employee_id、employee_name、date、start_hour、end_hour、reason。'
+from .contracts import (
+    CONSTRAINT_VIOLATION,
+    IDEMPOTENCY_CONFLICT,
+    INVALID_INPUT,
+    NEEDS_INPUT,
+    NOT_FOUND,
+    OK,
+    STALE_INVITATION,
+    VERSION_CONFLICT,
+    result,
 )
-_DRAFT_SYSTEM = (
-    '你是咖啡店排班助手。根据给定事实写一条简短中文邀请，请 candidate_name 补班。'
-    '不要更换人选、日期或时间，不要新增事实。只输出 JSON：{"text":"..."}。'
-)
-_MANUAL = '也可以直接执行：python app.py leave <员工ID> <日期> <开始小时> <结束小时>'
-_CN = {'零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
-       '六': 6, '七': 7, '八': 8, '九': 9}
+from .engine_api import validate_engine_api
+from .parser import parse_leave_message
 
 
-def parse_leave_message(message, context, client=None):
-    """Extract a leave request. Missing or unverifiable fields become questions.
+def transition(state, command, engine_api):
+    """Apply one workflow command and return ``(new_state, response)``."""
 
-    The model never supplies an employee who is not named in the message.
-    Explicit dates and hour ranges in the text override the model.
-    """
-    if not isinstance(message, str) or not message.strip():
-        return _envelope('NEEDS_INPUT', '请提供请假消息。', ['请补充员工姓名、日期和整点时段。', _MANUAL],
-                         _fields(None, None, None, None, None, None), ['employee', 'date', 'time'], 'rules')
-    text = message.strip()
-    employees = _employees(context if isinstance(context, dict) else {})
-    today = _today(context if isinstance(context, dict) else {})
-    model_data, model_error = _ask_model(text, employees, today, client)
-    resolved = _resolve(text, employees, today, model_data)
-    if not resolved['missing']:
-        warning = None
-        if model_error and '未配置 DEEPSEEK_API_KEY' not in str(model_error):
-            warning = 'DeepSeek 调用失败，已改用有限格式解析：%s' % model_error
-        return _envelope('OK', '请假信息已解析，提交前请核对员工、日期和时间。', [],
-                         resolved['fields'], [], 'model' if model_data is not None else 'rules', warning)
-    questions = _questions(resolved['missing'])
-    if model_error:
-        notice = '未配置 DEEPSEEK_API_KEY，无法解析这段自然语言。' if '未配置 DEEPSEEK_API_KEY' in str(model_error) \
-            else 'DeepSeek 暂不可用：%s。' % model_error
-        return _envelope('MODEL_UNAVAILABLE', notice + '请补充完整信息，或改用结构化命令。',
-                         questions, resolved['fields'], resolved['missing'], 'rules')
-    return _envelope('NEEDS_INPUT', '请假信息不完整，请补充后再提交。',
-                     questions, resolved['fields'], resolved['missing'], 'model')
+    validate_engine_api(engine_api)
+    if not isinstance(state, dict):
+        return state, result(False, INVALID_INPUT, "state must be a mapping")
 
+    command = command if isinstance(command, dict) else {}
+    working = _prepare_state(state)
+    command_type = str(
+        command.get("type", command.get("command", command.get("action", "")))
+    ).strip().lower()
+    request_id = command.get("request_id")
+    fingerprint = _fingerprint(command)
 
-def draft_invitation(context, client=None):
-    """Write a candidate invitation. Unusable model output falls back to a fixed template."""
-    fallback = _invitation_template(context)
-    try:
-        raw = (client or DeepSeekClient()).complete([
-            {'role': 'system', 'content': _DRAFT_SYSTEM},
-            {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)},
-        ])
-        data = _extract_json(raw)
-        text = data.get('text') if isinstance(data, dict) else None
-        candidate = str(context.get('candidate_name') or '')
-        date = str(context.get('date') or '')
-        if isinstance(text, str) and candidate and candidate in text and date and date in text:
-            return text.strip()
-    except (ModelUnavailable, ValueError, TypeError):
-        pass
-    return fallback
+    previous = _processed_result(working, request_id)
+    if previous is not None:
+        if previous.get("fingerprint") != fingerprint:
+            return copy.deepcopy(state), result(
+                False,
+                IDEMPOTENCY_CONFLICT,
+                "request_id has already been used with different content",
+                version=_version(working),
+                data=_project(working),
+            )
+        return copy.deepcopy(state), copy.deepcopy(previous["result"])
 
+    expected_version = command.get("expected_version")
+    if expected_version is not None and str(expected_version) != str(_version(working)):
+        return copy.deepcopy(state), result(
+            False,
+            VERSION_CONFLICT,
+            "expected_version does not match the current state",
+            version=_version(working),
+            data=_project(working),
+        )
 
-def _ask_model(message, employees, today, client):
-    payload = {
-        'today': today,
-        'employees': employees,
-        'message': message[:4000],
-    }
-    try:
-        raw = (client or DeepSeekClient()).complete([
-            {'role': 'system', 'content': _PARSE_SYSTEM},
-            {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)},
-        ])
-        data = _extract_json(raw)
-        if not isinstance(data, dict):
-            raise ValueError('模型输出不是 JSON 对象')
-        return data, None
-    except (ModelUnavailable, ValueError) as exc:
-        return None, exc
-
-
-def _resolve(message, employees, today, model_data):
-    employee_id, employee_missing = _resolve_employee(message, employees)
-    date, date_missing = _resolve_date(message, today, (model_data or {}).get('date'))
-    start, end, time_missing = _resolve_hours(message, model_data)
-    name = next((row['name'] for row in employees if row['id'] == employee_id), None)
-    reason = _reason(message, (model_data or {}).get('reason'))
-    missing = [item for item in (employee_missing, date_missing, time_missing) if item]
-    return {'fields': _fields(employee_id, name, date, start, end, reason), 'missing': missing}
-
-
-def _resolve_employee(message, employees):
-    remaining = message
-    found = []
-    for row in sorted(employees, key=lambda item: len(item['name']), reverse=True):
-        if row['name'] in remaining:
-            found.append(row['id'])
-            remaining = remaining.replace(row['name'], ' ' * len(row['name']))
-    for match in re.finditer(r'(?<![A-Za-z0-9])E\d+', message):
-        if any(row['id'] == match.group() for row in employees) and match.group() not in found:
-            found.append(match.group())
-    if len(found) == 1:
-        return found[0], None
-    return None, 'employee'
-
-
-def _resolve_date(message, today, model_date):
-    iso = [item for item in re.findall(r'\d{4}-\d{2}-\d{2}', message) if _valid_day(item)]
-    relative = _relative_words(message)
-    month_days = _month_days(message, today)
-    if len(iso) > 1 or len(relative) > 1 or len(month_days) > 1:
-        return None, 'date'
-    signals = []
-    if len(iso) == 1:
-        signals.append(iso[0])
-    if len(relative) == 1:
-        if not today:
-            return None, 'date'
-        signals.append(_shift(today, relative[0]))
-    if len(month_days) == 1:
-        signals.append(month_days[0])
-    unique = []
-    for item in signals:
-        if item not in unique:
-            unique.append(item)
-    if len(unique) > 1:
-        return None, 'date'
-    if len(unique) == 1:
-        return unique[0], None
-    if today and _valid_day(model_date) and re.search(r'下周|这周|本周|周[一二三四五六日天]|星期[一二三四五六日天]', message):
-        return model_date, None
-    return None, 'date'
-
-
-def _resolve_hours(message, model_data):
-    if re.search(r'点半|时半', message) or any(item != '00' for item in re.findall(r':(\d{2})', message)):
-        return None, None, 'time_fraction'
-    ranges = _hour_ranges(message)
-    unique = []
-    for item in ranges:
-        if item not in unique:
-            unique.append(item)
-    if len(unique) > 1:
-        return None, None, 'time'
-    if len(unique) == 1:
-        start, end = unique[0]
-        if _valid_span(start, end):
-            return start, end, None
-        return None, None, 'time'
-    if _has_time_cue(message):
-        start = _as_hour(None if model_data is None else model_data.get('start_hour'))
-        end = _as_hour(None if model_data is None else model_data.get('end_hour'))
-        if _valid_span(start, end):
-            return start, end, None
-    return None, None, 'time'
-
-
-def _hour_ranges(message):
-    text = re.sub(r'\d{4}-\d{2}-\d{2}', ' ', message)
-    text = re.sub(r'\d{1,2}\s*月\s*\d{1,2}\s*日?', ' ', text)
-    pattern = re.compile(
-        r'([零一二两三四五六七八九十\d]{1,3})\s*(?:点|:00)?\s*(?:到|至|—|-|~)\s*'
-        r'([零一二两三四五六七八九十\d]{1,3})\s*(?:点|:00)?')
-    found = []
-    for left, right in pattern.findall(text):
-        start, end = _cn_number(left), _cn_number(right)
-        if start is not None and end is not None:
-            found.append((start, end))
-    return found
-
-
-def _reason(message, value):
-    if not isinstance(value, str):
-        return None
-    reason = value.strip()
-    if not reason or len(reason) > 80 or reason not in message:
-        return None
-    return reason
-
-
-def _employees(context):
-    rows = context.get('employees')
-    if not isinstance(rows, list):
-        return []
-    result = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        employee_id, name = row.get('id'), row.get('name')
-        if isinstance(employee_id, str) and employee_id.strip() and isinstance(name, str) and name.strip():
-            result.append({'id': employee_id.strip(), 'name': name.strip()})
-    return result
-
-
-def _today(context):
-    value = context.get('today')
-    if isinstance(value, str) and _valid_day(value):
-        return value
-    return None
-
-
-def _relative_words(message):
-    remaining = message
-    found = []
-    for word in ('大后天', '后天', '明天', '今天'):
-        if word in remaining:
-            found.append(word)
-            remaining = remaining.replace(word, ' ' * len(word))
-    return found
-
-
-def _shift(today, word):
-    offset = {'今天': 0, '明天': 1, '后天': 2, '大后天': 3}[word]
-    return (datetime.strptime(today, '%Y-%m-%d') + timedelta(days=offset)).strftime('%Y-%m-%d')
-
-
-def _month_days(message, today):
-    if not today:
-        return []
-    year = int(today[:4])
-    found = []
-    for month, day in re.findall(r'(\d{1,2})\s*月\s*(\d{1,2})\s*日?', message):
-        candidate = '%04d-%02d-%02d' % (year, int(month), int(day))
-        if _valid_day(candidate):
-            found.append(candidate)
-    return found
-
-
-def _valid_day(value):
-    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
-        return False
-    try:
-        datetime.strptime(value, '%Y-%m-%d')
-    except ValueError:
-        return False
-    return True
-
-
-def _cn_number(text):
-    if text.isdigit():
-        return int(text)
-    if text == '十':
-        return 10
-    if len(text) == 2 and text[0] == '十' and text[1] in _CN:
-        return 10 + _CN[text[1]]
-    if len(text) == 2 and text[1] == '十' and text[0] in _CN:
-        return _CN[text[0]] * 10
-    if len(text) == 3 and text[1] == '十' and text[0] in _CN and text[2] in _CN:
-        return _CN[text[0]] * 10 + _CN[text[2]]
-    if len(text) == 1 and text in _CN:
-        return _CN[text]
-    return None
-
-
-def _as_hour(value):
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, int):
-        hour = value
-    elif isinstance(value, float) and value.is_integer():
-        hour = int(value)
-    elif isinstance(value, str) and re.fullmatch(r'\d{1,2}', value.strip()):
-        hour = int(value.strip())
+    if command_type in ("submit_leave", "submit_leave_event"):
+        code, message, extra, changed = _submit_leave(working, command, engine_api)
+    elif command_type in ("candidate_reply", "reply", "handle_candidate_reply"):
+        code, message, extra, changed = _candidate_reply(working, command, engine_api)
+    elif command_type == "approve_or_assign_transfer":
+        nested_action = str(command.get("action", "")).lower().strip()
+        if nested_action in ("approve", "reject"):
+            code, message, extra, changed = _approval(working, command, nested_action)
+        elif nested_action == "assign_transfer":
+            code, message, extra, changed = _assign_transfer(working, command, engine_api)
+        else:
+            code, message, extra, changed = INVALID_INPUT, "action must be approve, reject or assign_transfer", {}, False
+    elif command_type in ("approve", "reject"):
+        code, message, extra, changed = _approval(working, command, command_type)
+    elif command_type == "assign_transfer":
+        code, message, extra, changed = _assign_transfer(working, command, engine_api)
+    elif command_type == "refresh":
+        code, message, extra, changed = _refresh(working, engine_api)
     else:
+        code, message, extra, changed = INVALID_INPUT, "unsupported workflow command", {}, False
+
+    if changed:
+        working["version"] = _version(working) + 1
+        _rebind_pending_versions(working)
+        _update_metrics(working, engine_api, stage="final")
+
+    response = result(
+        code == OK,
+        code,
+        message,
+        version=_version(working),
+        data=_project(working),
+        questions=extra.pop("questions", []),
+        **extra
+    )
+    if request_id and changed and code not in (VERSION_CONFLICT, IDEMPOTENCY_CONFLICT):
+        _record_processed(working, request_id, fingerprint, response)
+    return (working if changed else copy.deepcopy(state)), response
+
+
+def _submit_leave(state, command, engine_api):
+    payload = command.get("payload", command)
+    context = {}
+    if isinstance(payload, dict):
+        context.update(payload.get("context", {}))
+        message = payload.get("message")
+        request_payload = payload if message is None else message
+    else:
+        request_payload = payload
+        message = payload if isinstance(payload, str) else None
+    context.setdefault("employees", state.get("employees", []))
+    canonical = "coverage_requirements" in state.get("rules", {})
+    today = state.get("as_of", datetime.now().isoformat())[:10]
+    context.setdefault("today", command.get("today", today))
+    if canonical:
+        context["allow_minutes"] = True
+
+    parsed = parse_leave_message(request_payload, context)
+    if not parsed.get("ok"):
+        extra = {
+            "fields": parsed.get("fields", {}),
+            "missing": parsed.get("missing", []),
+            "source_message": parsed.get("source_message", message),
+            "questions": parsed.get("questions", []),
+        }
+        if parsed.get("errors"):
+            extra["errors"] = parsed["errors"]
+        return parsed.get("code", NEEDS_INPUT), parsed.get("message", "leave input is incomplete"), extra, False
+
+    fields = parsed["fields"]
+    _ensure_snapshots(state, engine_api)
+    schedule = _get_schedule(state)
+    employee_id = fields["employee_id"]
+    leave = {
+        "id": _next_id(state.get("leaves", []), "LE"),
+        "employee_id": employee_id,
+        "date": fields["date"],
+        "start": fields["start"],
+        "end": fields["end"],
+        "reason": fields.get("reason", ""),
+        "source_message": fields.get("source_message", parsed.get("source_message", "")),
+        "status": "accepted",
+    }
+    if canonical:
+        for key in ("date", "start", "end"):
+            leave.pop(key)
+        if "start_at" in fields:
+            leave.update(start_at=fields["start_at"], end_at=fields["end_at"])
+        else:
+            offset = datetime.fromisoformat(state["as_of"]).tzinfo
+            day = datetime.fromisoformat(fields["date"]).replace(tzinfo=offset)
+            leave.update(start_at=(day + timedelta(hours=fields["start"])).isoformat(),
+                         end_at=(day + timedelta(hours=fields["end"])).isoformat())
+    state.setdefault("leaves", []).append(leave)
+
+    affected = []
+    new_schedule = []
+    for shift in schedule:
+        if (_employee_id(shift) != employee_id or not _overlap(shift, leave)
+                or (canonical and shift["status"] not in ("scheduled", "confirmed", "in_progress"))):
+            new_schedule.append(shift)
+            continue
+        gap = _intersection(shift, leave)
+        affected.append((gap, shift))
+        new_schedule.extend(_split_shift(shift, leave))
+    _set_schedule(state, new_schedule)
+
+    if canonical:
+        originals = state["snapshots"]["original"]
+        after_leave = originals
+        for request in state["leaves"]:
+            if request.get("status") in ("withdrawn", "cancelled", "rejected"):
+                continue
+            after_leave = [piece for row in after_leave
+                           for piece in (_split_shift(row, request)
+                                         if _employee_id(row) == _employee_id(request) and _overlap(row, request)
+                                         else [row])]
+        state["snapshots"]["after_leave"] = after_leave
+        # Create events only for uncovered roles affected by the new absence.
+        detect = getattr(engine_api, "detect_gaps", None)
+        if detect:
+            uncovered = detect(state)
+            affected = [(dict(_intersection(gap, actual), missing=1), row)
+                        for gap, row in affected for actual in uncovered
+                        if (actual["store_id"], actual["role"]) == (gap["store_id"], gap["role"])
+                        and _overlap(gap, actual)]
+    elif not affected:
+        affected = [({
+            "date": fields["date"],
+            "start": fields["start"],
+            "end": fields["end"],
+            "role": fields.get("role", "senior"),
+            "missing": 1,
+        }, None)]
+
+    created = []
+    for gap, source_shift in affected:
+        event = {
+            "id": _next_id(state.get("events", []), "EV"),
+            "employee_id": employee_id,
+            "absent": employee_id,
+            "gap": copy.deepcopy(gap),
+            "status": "pending_solve",
+            "tried": [],
+            "replies": [],
+            "source_leave_id": leave["id"],
+            "affected_shift_id": source_shift.get("id") if source_shift else None,
+        }
+        state.setdefault("events", []).append(event)
+        _refresh_event(state, event, engine_api, reason="new leave")
+        created.append(event["id"])
+
+    _refresh_pending_events(state, engine_api, exclude=set(created))
+    _update_metrics(state, engine_api, stage="after_leave")
+    _log(state, "leave submitted: %s" % leave["id"])
+    return OK, "leave event submitted", {"event_ids": created, "fields": fields}, True
+
+
+def _candidate_reply(state, command, engine_api):
+    invitation_id = command.get("invitation_id")
+    employee_id = command.get("employee_id")
+    answer = str(command.get("answer", "")).lower().strip()
+    if not invitation_id or not employee_id or answer not in ("yes", "no"):
+        return INVALID_INPUT, "invitation_id, employee_id and answer=yes/no are required", {}, False
+    invitation = next((x for x in state["invitations"] if x.get("id") == invitation_id), None)
+    if invitation is None:
+        return NOT_FOUND, "invitation not found", {}, False
+    event = next((x for x in state["events"] if x.get("id") == invitation.get("event_id")), None)
+    if event is None:
+        return NOT_FOUND, "event not found", {}, False
+    if invitation.get("status") != "pending":
+        return STALE_INVITATION, "invitation is stale or no longer current", {"event_id": event.get("id")}, False
+    if _is_expired(invitation):
+        invitation["status"] = "expired"
+        return STALE_INVITATION, "invitation has expired", {"event_id": event.get("id")}, True
+    if (
+        invitation.get("schedule_version") != _version(state)
+        or invitation.get("employee_id") != employee_id
+        or event.get("status") != "negotiating"
+        or event.get("candidate") != employee_id
+    ):
+        return STALE_INVITATION, "invitation is stale or no longer current", {"event_id": event.get("id")}, False
+
+    reason = command.get("reason", "")
+    event.setdefault("replies", []).append({
+        "invitation_id": invitation_id,
+        "employee_id": employee_id,
+        "answer": answer,
+        "reason": reason,
+    })
+    if answer == "no":
+        invitation.update({"status": "rejected", "reply": "no", "reason": reason})
+        event.setdefault("tried", []).append(employee_id)
+        _refresh_event(state, event, engine_api, reason="candidate rejected")
+        _log(state, "candidate rejected invitation %s" % invitation_id)
+        return OK, "candidate rejection recorded and next candidate selected", {"event_id": event["id"]}, True
+
+    assignment = copy.deepcopy(event["gap"])
+    assignment.update({"employee_id": employee_id, "event_id": event["id"]})
+    validation = engine_api.validate_assignment(copy.deepcopy(state), assignment)
+    if not _valid_validation(validation):
+        violations = _violations(validation)
+        invitation.update({"status": "rejected", "reply": "yes", "reason": "; ".join(violations)})
+        event.setdefault("tried", []).append(employee_id)
+        _refresh_event(state, event, engine_api, reason="acceptance revalidation failed")
+        return CONSTRAINT_VIOLATION, "candidate acceptance failed hard-constraint validation", {
+            "event_id": event["id"],
+            "violations": violations,
+        }, True
+
+    invitation.update({"status": "accepted", "reply": "yes", "reason": reason})
+    shift = _make_shift(event["gap"], employee_id, "replacement-" + event["id"], state)
+    _append_shift(state, shift)
+    event.update({
+        "status": "completed",
+        "replacement": employee_id,
+        "replacement_cost": _shift_cost(state, shift),
+        "completed_at": _now(),
+    })
+    state.setdefault("change_orders", []).append({
+        "id": _next_id(state["change_orders"], "CO"),
+        "event_id": event["id"],
+        "before": {"employee_id": event.get("absent"), "gap": copy.deepcopy(event["gap"])},
+        "after": {"employee_id": employee_id, "shift_id": shift["id"]},
+        "reason": "candidate accepted",
+    })
+    _refresh_pending_events(state, engine_api, exclude={event["id"]})
+    _update_metrics(state, engine_api, stage="final")
+    _log(state, "candidate accepted invitation %s" % invitation_id)
+    return OK, "candidate accepted and schedule updated", {"event_id": event["id"]}, True
+
+
+def _approval(state, command, command_type):
+    event_id = command.get("event_id")
+    event = next((x for x in state["events"] if x.get("id") == event_id), None)
+    if event is None:
+        return NOT_FOUND, "event not found", {}, False
+    if event.get("status") != "pending_approval":
+        return CONSTRAINT_VIOLATION, "event is not waiting for store-manager approval", {"event_id": event_id}, False
+    action = "approve" if command_type == "approve" else "reject"
+    approval = {
+        "id": _next_id(state.get("approvals", []), "AP"),
+        "event_id": event_id,
+        "action": action,
+        "status": "approved" if action == "approve" else "rejected",
+        "approver_id": command.get("approver_id"),
+        "evidence": copy.deepcopy(command.get("payload", {})),
+        "time": _now(),
+    }
+    state.setdefault("approvals", []).append(approval)
+    if action == "approve":
+        event["status"] = "pending_transfer"
+        message = "emergency transfer proposal approved; waiting for confirmed assignment"
+    else:
+        event["status"] = "unresolved"
+        message = "emergency transfer proposal rejected; gap remains unresolved"
+    _log(state, "%s %s" % (action, event_id))
+    return OK, message, {"event_id": event_id, "approval_id": approval["id"]}, True
+
+
+def _assign_transfer(state, command, engine_api):
+    event_id = command.get("event_id")
+    event = next((x for x in state["events"] if x.get("id") == event_id), None)
+    if event is None:
+        return NOT_FOUND, "event not found", {}, False
+    if event.get("status") != "pending_transfer":
+        return CONSTRAINT_VIOLATION, "event is not waiting for transfer assignment", {"event_id": event_id}, False
+    payload = command.get("payload", {})
+    if not isinstance(payload, dict):
+        return INVALID_INPUT, "transfer payload must be a mapping", {}, False
+    employee_id = payload.get("employee_id") or payload.get("employee")
+    if not employee_id:
+        return NEEDS_INPUT, "transfer employee_id is required", {"questions": ["Provide the employee to transfer."]}, False
+    canonical = "start_at" in event["gap"]
+    if payload.get("confirmed") is False or (canonical and payload.get("confirmed") is not True):
+        return NEEDS_INPUT, "transfer requires explicit employee confirmation", {"questions": ["Confirm the transfer employee and shift."]}, False
+    if canonical:
+        source = next((row.get("store_id") for row in state["employees"]
+                       if _employee_id(row) == employee_id), None)
+        if not source or source == event["gap"]["store_id"]:
+            return CONSTRAINT_VIOLATION, "请选择其他门店的员工。", {}, False
+        payload = dict(payload, source_store_id=source, destination_store_id=event["gap"]["store_id"])
+    assignment = copy.deepcopy(event["gap"])
+    assignment.update({
+        "employee_id": employee_id,
+        "event_id": event_id,
+        "source_store_id": payload.get("source_store_id"),
+        "destination_store_id": payload.get("destination_store_id", state.get("store_id")),
+        "borrowed": True,
+    })
+    blocked = _candidate_block_reason(state, employee_id, event["gap"], ignore_event=event_id)
+    validation = engine_api.validate_assignment(copy.deepcopy(state), assignment)
+    violations = _violations(validation)
+    if blocked:
+        violations.append(blocked)
+    if violations:
+        return CONSTRAINT_VIOLATION, "transfer assignment failed validation", {
+            "event_id": event_id,
+            "violations": violations,
+        }, False
+    shift = _make_shift(event["gap"], employee_id, "transfer-" + event_id, state)
+    shift.update({"borrowed": True, "source_store_id": payload.get("source_store_id")})
+    _append_shift(state, shift)
+    event.update({"status": "completed", "replacement": employee_id, "transfer": copy.deepcopy(payload)})
+    for approval in state.get("approvals", []):
+        if approval.get("event_id") == event_id and approval.get("action") == "approve":
+            approval["status"] = "executed"
+    state.setdefault("change_orders", []).append({
+        "id": _next_id(state["change_orders"], "CO"),
+        "event_id": event_id,
+        "after": {"employee_id": employee_id, "shift_id": shift["id"], "borrowed": True},
+        "reason": "confirmed cross-store transfer",
+    })
+    _refresh_pending_events(state, engine_api, exclude={event_id})
+    _log(state, "transfer assigned for %s" % event_id)
+    return OK, "transfer confirmed and schedule updated", {"event_id": event_id}, True
+
+
+def _refresh(state, engine_api):
+    changed = False
+    for event in list(state.get("events", [])):
+        if event.get("status") == "negotiating":
+            _refresh_event(state, event, engine_api, reason="manual refresh")
+            changed = True
+    if changed:
+        _log(state, "pending invitations refreshed")
+    return OK, "pending invitations refreshed", {}, changed
+
+
+def _prepare_state(state):
+    working = copy.deepcopy(state)
+    working.setdefault("schema_version", 1)
+    working.setdefault("version", 0)
+    working.setdefault("employees", [])
+    working.setdefault("leaves", [])
+    working.setdefault("events", [])
+    working.setdefault("invitations", [])
+    working.setdefault("approvals", [])
+    working.setdefault("change_orders", [])
+    working.setdefault("logs", [])
+    working.setdefault("snapshots", {})
+    working.setdefault("metrics", {})
+    working.setdefault("processed_requests", {})
+    if "schedule" not in working:
+        working["schedule"] = working.get("shifts", [])
+    if "shifts" in working:
+        working["shifts"] = working["schedule"]
+    return working
+
+
+def _ensure_snapshots(state, engine_api):
+    snapshots = state.setdefault("snapshots", {})
+    if "original_schedule" not in snapshots:
+        snapshots["original_schedule"] = copy.deepcopy(state.get("original_shifts", _get_schedule(state)))
+    if "original" not in state.get("metrics", {}):
+        _update_metrics(state, engine_api, stage="original")
+
+
+def _refresh_pending_events(state, engine_api, exclude=None):
+    exclude = exclude or set()
+    for event in list(state.get("events", [])):
+        if event.get("id") in exclude:
+            continue
+        if event.get("status") == "negotiating":
+            candidate = event.get("candidate")
+            gap = event.get("gap", {})
+            if candidate:
+                blocked = _candidate_block_reason(state, candidate, gap, ignore_event=event.get("id"))
+                if "start_at" in gap:
+                    blocked = not _valid_validation(engine_api.validate_assignment(state, dict(gap, employee_id=candidate)))
+                if blocked:
+                    _refresh_event(state, event, engine_api, reason="schedule changed")
+
+
+def _refresh_event(state, event, engine_api, reason="refresh"):
+    for invitation in state.get("invitations", []):
+        if invitation.get("event_id") == event.get("id") and invitation.get("status") == "pending":
+            invitation.update({"status": "invalidated", "reason": reason})
+    event["status"] = "pending_solve"
+    raw = engine_api.find_candidates(copy.deepcopy(state), copy.deepcopy(event["gap"]))
+    excluded = []
+    if isinstance(raw, dict):
+        excluded = copy.deepcopy(raw.get("excluded", []))
+        raw = raw.get("candidates", raw.get("ranking", raw.get("ranked", [])))
+    raw = raw or []
+    ranking = []
+    for item in raw:
+        candidate = _candidate_entry(item)
+        employee_id = candidate.get("employee_id")
+        if not employee_id:
+            continue
+        if employee_id in event.setdefault("tried", []):
+            excluded.append({"employee_id": employee_id, "reasons": ["already tried for this event"]})
+            continue
+        blocked = _candidate_block_reason(state, employee_id, event["gap"], ignore_event=event.get("id"))
+        if blocked:
+            excluded.append({"employee_id": employee_id, "reasons": [blocked]})
+            continue
+        if "weekly_hours" not in candidate:
+            candidate["weekly_hours"] = _employee_hours(state, employee_id, event["gap"].get("date"))
+        if "cost" not in candidate:
+            candidate["cost"] = _candidate_cost(state, employee_id, event["gap"])
+        ranking.append(candidate)
+    ranking.sort(key=lambda x: (x.get("cost", 0), x.get("weekly_hours", 0), x.get("employee_id", "")))
+    event["ranking"], event["excluded"] = ranking, excluded
+    if not ranking:
+        event.update({
+            "status": "pending_approval",
+            "candidate": None,
+            "proposal": {
+                "type": "cross_store_transfer",
+                "gap": copy.deepcopy(event["gap"]),
+                "tried": list(event.get("tried", [])),
+                "excluded": copy.deepcopy(excluded),
+                "message": "No locally compliant candidate remains; manager approval is required.",
+            },
+        })
+        return
+    chosen = ranking[0]["employee_id"]
+    event.update({"status": "negotiating", "candidate": chosen})
+    invitation = {
+        "id": _next_id(state.get("invitations", []), "INV"),
+        "event_id": event["id"],
+        "employee_id": chosen,
+        "status": "pending",
+        "expires_at": event.get("expires_at"),
+        "schedule_version": _version(state),
+        "reply": None,
+        "reason": "",
+    }
+    state.setdefault("invitations", []).append(invitation)
+    event["invitation_id"] = invitation["id"]
+
+
+def _valid_validation(validation):
+    if validation is None:
+        return True
+    if isinstance(validation, bool):
+        return validation
+    if not isinstance(validation, dict):
+        return False
+    return bool(validation.get("valid", False)) and not validation.get("violations")
+
+
+def _violations(validation):
+    if isinstance(validation, dict):
+        values = validation.get("violations", [])
+        return [value.get("message", str(value)) if isinstance(value, dict) else str(value) for value in values]
+    if validation is False:
+        return ["engine rejected the assignment"]
+    return []
+
+
+def _candidate_entry(item):
+    if isinstance(item, str):
+        return {"employee_id": item}
+    if isinstance(item, dict):
+        entry = copy.deepcopy(item)
+        entry.setdefault("employee_id", entry.get("employee") or entry.get("candidate_id") or entry.get("id"))
+        return entry
+    return {}
+
+
+def _candidate_block_reason(state, employee_id, gap, ignore_event=None):
+    employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), None)
+    if "start_at" in gap:
+        # The engine already checks availability, hours and conflicts on canonical state.
         return None
-    if 0 <= hour <= 24:
-        return hour
+    if employee is not None:
+        role = gap.get("role")
+        if role and employee.get("role") and employee.get("role") != role:
+            return "role does not match gap"
+        availability = employee.get("availability", employee.get("available"))
+        if availability and isinstance(availability, (list, tuple)) and len(availability) == 2:
+            if _number(gap.get("start")) < _number(availability[0]) or _number(gap.get("end")) > _number(availability[1]):
+                return "outside employee availability"
+    for leave in state.get("leaves", []):
+        if _employee_id(leave) == employee_id and _overlap(leave, gap):
+            return "employee has leave during the gap"
+    for shift in _get_schedule(state):
+        if _employee_id(shift) == employee_id and _overlap(shift, gap):
+            return "employee has an overlapping shift"
+    limit = state.get("rules", {}).get("weekly_limit")
+    if limit is not None and _employee_hours(state, employee_id, gap.get("date")) + _duration(gap) > float(limit):
+        return "weekly hours would exceed the configured limit"
     return None
 
 
-def _valid_span(start, end):
-    return start is not None and end is not None and 0 <= start < end <= 24
+def _employee_hours(state, employee_id, week_date=None):
+    employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), {})
+    if week_date is None:
+        base = employee.get("other_hours", employee.get("worked_hours", 0)) or 0
+        schedule_hours = sum(_duration(x) for x in _get_schedule(state) if _employee_id(x) == employee_id)
+        worked_hours = sum(_duration(x) for x in state.get("worked_time", []) if _employee_id(x) == employee_id)
+        return float(base) + schedule_hours + worked_hours
+    target_week = _week_key(week_date)
+    by_week = employee.get("other_hours_by_week")
+    if isinstance(by_week, dict):
+        base = by_week.get(target_week, 0) or 0
+    else:
+        peak_week = _week_key(state.get("rules", {}).get("peak_date"))
+        base = employee.get("other_hours", employee.get("worked_hours", 0)) if target_week == peak_week else 0
+    schedule_hours = sum(
+        _duration(x)
+        for x in _get_schedule(state)
+        if _employee_id(x) == employee_id and _week_key(_date(x)) == target_week
+    )
+    worked_hours = sum(
+        _duration(x)
+        for x in state.get("worked_time", [])
+        if _employee_id(x) == employee_id and _week_key(_date(x)) == target_week
+    )
+    return float(base or 0) + schedule_hours + worked_hours
 
 
-def _has_time_cue(message):
-    return re.search(r'\d{1,2}\s*[:点时]|[零一二两三四五六七八九十]{1,3}\s*点', message) is not None
+def _candidate_cost(state, employee_id, gap):
+    employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), {})
+    return float(employee.get("rate", employee.get("hourly_rate", 0)) or 0) * _duration(gap)
 
 
-def _questions(missing):
-    questions = []
-    if 'employee' in missing:
-        questions.append('请补充唯一员工姓名。')
-    if 'date' in missing:
-        questions.append('请补充明确的请假日期。')
-    if 'time' in missing:
-        questions.append('请补充整点开始和结束时间，例如 7到11点。')
-    if 'time_fraction' in missing:
-        questions.append('当前演示只接受整点小时，请改用结构化命令说明时间。')
-    questions.append(_MANUAL)
-    return questions
-
-
-def _fields(employee_id, name, date, start, end, reason):
-    return {
-        'employee_id': employee_id, 'employee_name': name, 'date': date,
-        'start_hour': start, 'end_hour': end, 'reason': reason,
-    }
-
-
-def _envelope(code, message, questions, fields, missing, source, warning=None):
-    return {
-        'ok': code == 'OK', 'code': code, 'message': message, 'questions': questions,
-        'fields': fields, 'missing': missing, 'source': source, 'warning': warning,
-    }
-
-
-def _invitation_template(context):
-    reason = context.get('reason') or ''
-    reason_text = '原因是%s。' % reason if reason else ''
-    return '%s你好，%s于%s %s点至%s点无法上%s班次。%s想请你补位，是否可以？' % (
-        context.get('candidate_name') or '', context.get('absent_name') or '',
-        context.get('date') or '', context.get('start_hour'), context.get('end_hour'),
-        context.get('role') or '原', reason_text)
-
-
-def _extract_json(text):
-    if not isinstance(text, str):
-        raise ValueError('模型输出不是文本')
-    stripped = text.strip()
-    stripped = re.sub(r'^```(?:json)?\s*', '', stripped)
-    stripped = re.sub(r'\s*```$', '', stripped)
+def _update_metrics(state, engine_api, stage="final"):
+    metrics = state.setdefault("metrics", {})
+    if "coverage_requirements" in state.get("rules", {}):
+        state["metrics"] = engine_api.calculate_metrics(state)
+        return
+    local = _local_metrics(state, _get_schedule(state))
     try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        start, end = stripped.find('{'), stripped.rfind('}')
-        if start >= 0 and end > start:
-            return json.loads(stripped[start:end + 1])
-        raise ValueError('模型输出不是 JSON')
+        external = engine_api.calculate_metrics(copy.deepcopy(state))
+        if isinstance(external, dict):
+            local.update(copy.deepcopy(external))
+    except Exception:
+        pass
+    if stage == "original":
+        metrics.setdefault("original", local)
+    elif stage == "after_leave":
+        metrics["after_leave"] = local
+    else:
+        metrics["final"] = local
+    if "original" in metrics and "after_leave" in metrics and "final" in metrics:
+        metrics["replacement_increment"] = metrics["final"].get("cost", 0) - metrics["after_leave"].get("cost", 0)
+        metrics["change_from_original"] = metrics["final"].get("cost", 0) - metrics["original"].get("cost", 0)
+
+
+def _local_metrics(state, schedule):
+    cost = sum(_shift_cost(state, shift) for shift in schedule)
+    hours = {}
+    for employee in state.get("employees", []):
+        employee_id = _employee_id(employee)
+        if employee_id:
+            hours[employee_id] = _employee_hours(state, employee_id)
+    return {"cost": cost, "hours_by_employee": hours}
+
+
+def _project(state):
+    return {
+        "events": copy.deepcopy(state.get("events", [])),
+        "invitations": copy.deepcopy(state.get("invitations", [])),
+        "approvals": copy.deepcopy(state.get("approvals", [])),
+        "schedule": copy.deepcopy(_get_schedule(state)),
+        "gaps": _open_gaps(state),
+        "metrics": copy.deepcopy(state.get("metrics", {})),
+        "change_orders": copy.deepcopy(state.get("change_orders", [])),
+        "logs": copy.deepcopy(state.get("logs", [])),
+    }
+
+
+def _open_gaps(state):
+    return [
+        copy.deepcopy(event["gap"])
+        for event in state.get("events", [])
+        if event.get("status") in ("negotiating", "pending_approval", "pending_transfer", "unresolved") and event.get("gap")
+    ]
+
+
+def _get_schedule(state):
+    return state.setdefault("schedule", [])
+
+
+def _set_schedule(state, schedule):
+    state["schedule"] = schedule
+    if "shifts" in state:
+        state["shifts"] = schedule
+
+
+def _append_shift(state, shift):
+    schedule = _get_schedule(state)
+    schedule.append(shift)
+    _set_schedule(state, schedule)
+
+
+def _make_shift(gap, employee_id, shift_id, state):
+    if "start_at" in gap:
+        return dict({key: gap[key] for key in ("store_id", "role", "start_at", "end_at")},
+                    id=shift_id, employee_id=employee_id, status="confirmed")
+    shift = {
+        "id": shift_id,
+        "employee_id": employee_id,
+        "date": gap.get("date"),
+        "start": gap.get("start"),
+        "end": gap.get("end"),
+        "role": gap.get("role"),
+        "status": "scheduled",
+    }
+    if "shifts" in state:
+        shift["employee"] = employee_id
+    return shift
+
+
+def _split_shift(shift, leave):
+    if "start_at" in shift and "start_at" in leave:
+        start, end = _timestamps(shift)
+        left, right = _timestamps(leave)
+        pieces = []
+        for a, b, suffix in ((start, min(left, end), "L"), (max(right, start), end, "R")):
+            if a < b:
+                pieces.append(dict(shift, id=shift["id"] + suffix,
+                                   start_at=a.isoformat(), end_at=b.isoformat()))
+        return pieces
+    start, end = _start(shift), _end(shift)
+    leave_start, leave_end = _start(leave), _end(leave)
+    pieces = []
+    if start < leave_start:
+        pieces.append(_copy_interval(shift, start, leave_start, "L"))
+    if leave_end < end:
+        pieces.append(_copy_interval(shift, leave_end, end, "R"))
+    return pieces
+
+
+def _copy_interval(source, start, end, suffix):
+    item = copy.deepcopy(source)
+    item["id"] = str(source.get("id", "shift")) + suffix
+    item["start"], item["end"] = start, end
+    return item
+
+
+def _timestamps(row):
+    return tuple(datetime.fromisoformat(row[key].replace("Z", "+00:00")) for key in ("start_at", "end_at"))
+
+
+def _intersection(a, b):
+    if "start_at" in a and "start_at" in b:
+        left, right = _timestamps(a)
+        start, end = _timestamps(b)
+        return dict(store_id=a["store_id"], role=a["role"], missing=1,
+                    start_at=max(left, start).isoformat(), end_at=min(right, end).isoformat())
+    return {
+        "date": _date(a) or _date(b),
+        "start": max(_start(a), _start(b)),
+        "end": min(_end(a), _end(b)),
+        "role": a.get("role", b.get("role", "senior")),
+        "missing": 1,
+    }
+
+
+def _overlap(a, b):
+    if "start_at" in a and "start_at" in b:
+        left, right = _timestamps(a)
+        start, end = _timestamps(b)
+        return left < end and start < right
+    return _date(a) == _date(b) and _start(a) < _end(b) and _start(b) < _end(a)
+
+
+def _date(item):
+    value = item.get("date")
+    if value:
+        return str(value)[:10]
+    value = item.get("start_at")
+    return str(value)[:10] if value else None
+
+
+def _week_key(value):
+    text = str(value or "")[:10]
+    try:
+        iso = datetime.strptime(text, "%Y-%m-%d").date().isocalendar()
+        return "%04d-W%02d" % (iso[0], iso[1])
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def _start(item):
+    value = item.get("start")
+    if value is None:
+        value = item.get("start_at", 0)
+    return _number(value)
+
+
+def _end(item):
+    value = item.get("end")
+    if value is None:
+        value = item.get("end_at", 0)
+    return _number(value)
+
+
+def _number(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    match = re.search(r"(\d{1,2})(?::(\d{2}))?", str(value))
+    if not match:
+        return 0.0
+    return float(match.group(1)) + float(match.group(2) or 0) / 60.0
+
+
+def _duration(item):
+    if "start_at" in item:
+        start, end = _timestamps(item)
+        return max(0.0, (end - start).total_seconds() / 3600)
+    return max(0.0, _end(item) - _start(item))
+
+
+def _employee_id(item):
+    if not isinstance(item, dict):
+        return None
+    return item.get("employee_id") or item.get("employee") or item.get("id")
+
+
+def _shift_cost(state, shift):
+    employee_id = _employee_id(shift)
+    employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), {})
+    rate = employee.get("rate", employee.get("hourly_rate", 0)) or 0
+    return float(rate) * _duration(shift)
+
+
+def _next_id(rows, prefix):
+    numbers = []
+    for row in rows or []:
+        value = str(row.get("id", "")) if isinstance(row, dict) else ""
+        match = re.match(re.escape(prefix) + r"(\d+)$", value)
+        if match:
+            numbers.append(int(match.group(1)))
+    return "%s%d" % (prefix, max(numbers or [0]) + 1)
+
+
+def _version(state):
+    try:
+        return int(state.get("version", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _is_expired(invitation):
+    value = invitation.get("expires_at")
+    if not value:
+        return False
+    try:
+        expires = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        now = datetime.now(expires.tzinfo) if expires.tzinfo else datetime.now()
+        return now >= expires
+    except (TypeError, ValueError):
+        return False
+
+
+def _log(state, message):
+    state.setdefault("logs", []).append({"time": _now(), "message": message})
+
+
+def _rebind_pending_versions(state):
+    for invitation in state.get("invitations", []):
+        if invitation.get("status") == "pending":
+            invitation["schedule_version"] = _version(state)
+
+
+def _fingerprint(command):
+    payload = {key: value for key, value in command.items() if key != "request_id"}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _processed_result(state, request_id):
+    if not request_id:
+        return None
+    rows = state.get("processed_requests", {})
+    if isinstance(rows, dict):
+        return rows.get(str(request_id))
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("request_id")) == str(request_id):
+            return row
+    return None
+
+
+def _record_processed(state, request_id, fingerprint, response):
+    rows = state.setdefault("processed_requests", {})
+    record = {"fingerprint": fingerprint, "result": copy.deepcopy(response)}
+    if isinstance(rows, list):
+        rows.append({"request_id": str(request_id), **record})
+    else:
+        rows[str(request_id)] = record
+
+
+__all__ = ["parse_leave_message", "transition"]

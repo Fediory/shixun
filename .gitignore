@@ -3,3 +3,5 @@ __pycache__/
 data/state.json
 data/*.tmp
 .env
+.streamlit/secrets.toml
+data/shared.sqlite3*
