@@ -3,6 +3,9 @@
 from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
+from hmac import compare_digest
+import json
 from pathlib import Path
 from threading import RLock
 
@@ -308,14 +311,24 @@ class LocalDemoClient:
 class SharedScheduleClient(LocalDemoClient):
     """Same staffing commands, backed by one durable team workspace."""
 
-    def __init__(self, store):
+    def __init__(self, store, *, legacy_credentials=None):
         self._lock = RLock()
         self._store = store
+        self._legacy_credentials = legacy_credentials
         self._dashboard = None
         self._dashboard_state = None
 
     def _initialize(self):
-        self._store.initialize(lambda: _seed("normal"), restore_workspace_week)
+        self._store.initialize(lambda: _seed("normal"), restore_workspace_week,
+                               legacy_credentials=self._legacy_credentials)
+
+    def get_employee_credential(self, employee_id):
+        self._initialize()
+        return self._store.employee_credential(employee_id)
+
+    def set_employee_credential(self, employee_id, encoded):
+        self._initialize()
+        return self._store.set_employee_credential(employee_id, encoded)
 
     def get_revision(self):
         self._initialize()
@@ -326,12 +339,24 @@ class SharedScheduleClient(LocalDemoClient):
         with self._lock:
             revision = self._dashboard["version"] if self._dashboard is not None else None
             document = self._store.read_if_changed(revision)
-            if document is not None:
-                state = document["state"]
-                self._dashboard = result(True, OK, "已加载团队排班。", state["version"],
-                                         _projection(state, document["history"]))
-                self._dashboard_state = state
-            return deepcopy(self._dashboard)
+            return self._cached_dashboard(document)
+
+    def get_employee_dashboard_state(self, employee_id, fingerprint):
+        self._initialize()
+        with self._lock:
+            revision = self._dashboard["version"] if self._dashboard is not None else None
+            raw, encoded = self._store.read_employee_view(employee_id, revision)
+            if not encoded or not compare_digest(fingerprint, sha256(encoded.encode()).digest()):
+                return None
+            return self._cached_dashboard(json.loads(raw) if raw is not None else None)
+
+    def _cached_dashboard(self, document):
+        if document is not None:
+            state = document["state"]
+            self._dashboard = result(True, OK, "已加载团队排班。", state["version"],
+                                     _projection(state, document["history"]))
+            self._dashboard_state = state
+        return deepcopy(self._dashboard)
 
     def get_preview_state(self, *, displayed_version=None):
         with self._lock:

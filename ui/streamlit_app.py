@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 import top_level
 from shared_store import SharedScheduleStore, StoreUnavailable
 from ui.mock_client import DATE, SCENARIOS, TZ, MockClient
-from ui.employee_access import EmployeeClient, demo_credential, verify_password
+from ui.employee_access import EmployeeClient, demo_credential, password_hash, verify_password
 from workflow.llm_client import get_default_model_client
 from workflow.parser import parse_leave_message
 from workflow.replies import parse_candidate_reply
@@ -61,7 +61,7 @@ def _setting(name):
 @st.cache_resource
 def shared_client(database_url, sqlite_path):
     store = SharedScheduleStore(database_url=database_url, sqlite_path=sqlite_path)
-    return top_level.SharedScheduleClient(store)
+    return top_level.SharedScheduleClient(store, legacy_credentials=legacy_employee_credentials())
 
 
 @st.cache_resource
@@ -1127,6 +1127,49 @@ def show_directory(data, store_id, date):
                 st.caption("当天暂无排班。")
 
 
+def show_employee_account_management(client, data):
+    stores = {row["id"]: row["name"] for row in data["stores"]}
+    employees = {row["id"]: f"{row['name']} · {row['id']} · {stores.get(row['store_id'], row['store_id'])}"
+                 for row in data["employees"]}
+    with st.expander("员工账号管理"):
+        employee_id = st.selectbox("选择员工", employees, format_func=employees.get, index=None,
+                                   placeholder="搜索姓名、工号或门店")
+        if employee_id is None:
+            return
+        try:
+            active = bool(client.get_employee_credential(employee_id))
+            st.caption("登录状态：已开通" if active else "登录状态：未开通或已停用")
+            action = st.radio("账号操作", ("重置密码", "停用账号") if active else ("开通账号",),
+                              horizontal=True, key=f"account_action_{employee_id}")
+
+            with st.form(f"employee_account_{employee_id}_{action}", clear_on_submit=True):
+                if action == "停用账号":
+                    confirmed = st.checkbox("确认停用该员工的网页登录")
+                else:
+                    password = st.text_input("新密码", type="password", max_chars=128)
+                    repeated = st.text_input("确认新密码", type="password", max_chars=128)
+                submitted = st.form_submit_button(action, type="primary")
+            if not submitted:
+                return
+            if action == "停用账号":
+                if not confirmed:
+                    st.warning("请勾选确认后再停用。")
+                    return
+                encoded = None
+            else:
+                if len(password) < 8 or repeated != password:
+                    st.error("新密码至少 8 位，两次输入须一致。")
+                    return
+                encoded = password_hash(password)
+            if not client.set_employee_credential(employee_id, encoded):
+                st.error("当前员工档案或账号已变化，请刷新后重试。")
+                return
+            st.session_state.employee_account_notice = f"{employees[employee_id]} · 已{action}"
+            st.rerun()
+        except StoreUnavailable as error:
+            st.error(str(error))
+
+
 def login_team(password):
     expected = sha256(password.encode()).digest()
     entered = st.session_state.get("team_password_input", "")
@@ -1137,9 +1180,7 @@ def login_team(password):
         st.session_state.team_login_error = True
 
 
-def employee_credentials(is_shared):
-    if not is_shared:
-        return None
+def legacy_employee_credentials():
     raw = _setting("SHIXUN_EMPLOYEE_PASSWORDS") or "{}"
     accounts = json.loads(raw) if isinstance(raw, str) else dict(raw)
     if not isinstance(accounts, dict) or any(not isinstance(value, str) for value in accounts.values()):
@@ -1147,19 +1188,20 @@ def employee_credentials(is_shared):
     return accounts
 
 
-def credential_for(employee_id, accounts):
-    return demo_credential(employee_id) if accounts is None else accounts.get(employee_id, "")
-
-
-def login_employee(accounts):
+def login_employee(client):
     employee_id = st.session_state.get("employee_id_input", "").strip()
     entered = st.session_state.get("employee_password_input", "")
-    credential = credential_for(employee_id, accounts)
-    if employee_id and verify_password(entered, credential):
+    st.session_state.pop("employee_login_error", None)
+    try:
+        credential = (client.get_employee_credential(employee_id) if client is not None
+                      else demo_credential(employee_id)) if employee_id else None
+    except StoreUnavailable as error:
+        st.session_state.employee_login_error = str(error)
+        return
+    if credential and verify_password(entered, credential):
         st.session_state.employee_access = (employee_id, sha256(credential.encode()).digest())
-        st.session_state.pop("employee_login_error", None)
     else:
-        st.session_state.employee_login_error = True
+        st.session_state.employee_login_error = "工号或密码不正确。"
 
 
 def logout():
@@ -1168,7 +1210,7 @@ def logout():
             del st.session_state[key]
 
 
-def show_manager_entry(team_password=None, accounts=None):
+def show_manager_entry(team_password=None, client=None):
     with st.container(key="manager_entry"):
         st.title("门店排班")
         st.write("安排好每一班，也照顾好每一个人。")
@@ -1197,16 +1239,19 @@ def show_manager_entry(team_password=None, accounts=None):
                 st.text_input("员工工号", key="employee_id_input")
                 st.text_input("员工密码", type="password", key="employee_password_input")
                 st.form_submit_button("进入员工工作台", type="primary", width="stretch",
-                                      on_click=login_employee, args=(accounts,))
+                                      on_click=login_employee, args=(client,))
             if st.session_state.get("employee_login_error"):
-                st.error("工号或密码不正确。")
-            if accounts is None:
+                st.error(st.session_state.employee_login_error)
+            if client is not None:
+                st.caption("员工账号由店长在「员工名册 → 员工账号管理」开通。")
+            else:
                 with st.expander("查看演示账号"):
                     st.caption("密码为工号加 -2026，例如 E1 的密码是 E1-2026。")
                     st.write("林小满 · E1　周拿铁 · E2")
 
 
-def show_employee_workspace(client, response, employee_id):
+def show_employee_workspace(client, response, employee_id, *, fingerprint=None):
+    actions = EmployeeClient(client, employee_id, fingerprint=fingerprint)
     data, version = response["data"], response["version"]
     employee = next((row for row in data["employees"] if row["id"] == employee_id), None)
     if employee is None:
@@ -1246,7 +1291,7 @@ def show_employee_workspace(client, response, employee_id):
     if state is not None:
         from ui.agent_panel import employee_invitations
 
-        employee_invitations(client, state, employee_id, save_action_result)
+        employee_invitations(actions, state, employee_id, save_action_result)
     st.subheader("我的一周班表")
     scopes = {day: {"scope": row["scope"]} for day, row in data.get("payroll_by_date", {}).items()
               if row.get("scope")}
@@ -1271,14 +1316,14 @@ def show_employee_workspace(client, response, employee_id):
         if leave_mode == "用一句话请假":
             from ui.agent_panel import employee_leave_chat
 
-            employee_leave_chat(client, state, employee_id, day, save_action_result)
+            employee_leave_chat(actions, state, employee_id, day, save_action_result)
         else:
-            show_leave_form(EmployeeClient(client, employee_id), version, personal,
+            show_leave_form(actions, version, personal,
                             {employee_id: employee["name"]}, day, state, expanded=True, employee_id=employee_id)
         if state is not None:
             from ui.agent_panel import employee_checkin
 
-            employee_checkin(client, state, employee_id, day, save_action_result)
+            employee_checkin(actions, state, employee_id, day, save_action_result)
     st.subheader("我的请假记录")
     events = [event for event in data.get("events", []) if event["employee_id"] == employee_id]
     if not events:
@@ -1572,26 +1617,30 @@ def main():
     if is_shared and (not isinstance(password, str) or not password.strip()):
         st.error("共享工作台需要配置团队访问口令。")
         return
-    try:
-        accounts = employee_credentials(is_shared)
-    except (ValueError, TypeError):
-        st.error("员工账号配置格式有误，请联系管理员。")
-        return
     employee_id = None
-    access = st.session_state.get("employee_access")
-    if access:
-        credential = credential_for(access[0], accounts)
-        if credential and compare_digest(access[1], sha256(credential.encode()).digest()):
-            employee_id = access[0]
+    response = None
     manager_access = (compare_digest(st.session_state.get("team_access", b""), sha256(password.encode()).digest())
                       if is_shared else st.session_state.get("manager_demo", False))
-    if not employee_id and not manager_access:
-        show_manager_entry(password, accounts)
-        return
     try:
-        client = shared_client(database_url, sqlite_path) if is_shared else get_client()
-        response = client.get_dashboard_state()
-    except (StoreUnavailable, ValueError) as error:
+        client = shared_client(database_url, sqlite_path) if is_shared else None
+        access = st.session_state.get("employee_access")
+        if access:
+            if is_shared:
+                response = client.get_employee_dashboard_state(*access)
+                if response is not None:
+                    employee_id = access[0]
+            elif compare_digest(access[1], sha256(demo_credential(access[0]).encode()).digest()):
+                employee_id = access[0]
+            if not employee_id:
+                st.session_state.pop("employee_access", None)
+        if not employee_id and not manager_access:
+            show_manager_entry(password, client)
+            return
+        if client is None:
+            client = get_client()
+        if response is None:
+            response = client.get_dashboard_state()
+    except (StoreUnavailable, ValueError, TypeError) as error:
         st.error(str(error))
         return
     if not response["ok"]:
@@ -1604,7 +1653,8 @@ def main():
         sync_workspace(client, version, data.get("invitations", []), monotonic() + 7)
     if employee_id:
         try:
-            show_employee_workspace(client, response, employee_id)
+            show_employee_workspace(client, response, employee_id,
+                                    fingerprint=access[1] if is_shared else None)
         except StoreUnavailable as error:
             st.error(str(error))
         return
@@ -1695,6 +1745,10 @@ def main():
         show_schedule(data, client, version, names, date, active, store_name)
         show_recent_records(data)
     elif page == "员工名册":
+        if is_shared and manager_access:
+            if notice := st.session_state.pop("employee_account_notice", None):
+                st.success(notice)
+            show_employee_account_management(client, data)
         show_directory(data, store_id, date)
     elif page == "智能体执行":
         st.subheader("智能体执行")

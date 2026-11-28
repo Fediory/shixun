@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
+from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from shared_store import SharedScheduleStore
 from top_level import LocalDemoClient, SharedScheduleClient
+from ui.employee_access import EmployeeClient, password_hash, verify_password
 
 
 def leave(client, request_id, version):
@@ -31,8 +33,8 @@ class SharedStoreTests(TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "state.sqlite3"
 
-    def client(self):
-        return SharedScheduleClient(SharedScheduleStore(sqlite_path=self.path))
+    def client(self, **options):
+        return SharedScheduleClient(SharedScheduleStore(sqlite_path=self.path), **options)
 
     def assert_uninitialized(self):
         self.assertFalse(self.path.exists())
@@ -58,6 +60,74 @@ class SharedStoreTests(TestCase):
             self.assertEqual(current["data"]["metrics"]["replacement_increment"], 6000)
             self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
             self.assertEqual(reopened.get_revision(), 2)
+
+    def test_credentials_migrate_once_and_database_changes_take_effect(self):
+        initial = leave(self.client(), "preserved-leave", 0)
+        self.assertTrue(initial["ok"])
+        original = password_hash("previous-password")
+        override = password_hash("new-password")
+        existing = self.client()
+        self.assertTrue(existing.set_employee_credential("E2", override))
+        legacy = {"E1": original, "E2": original, "E3": "plaintext", "missing-id": original}
+        old_session = sha256(original.encode()).digest()
+        migrated = self.client(legacy_credentials=legacy)
+        self.assertTrue(verify_password("previous-password", migrated.get_employee_credential("E1")))
+        self.assertEqual(migrated.get_employee_credential("E2"), override)
+        self.assertIsNone(migrated.get_employee_credential("E3"))
+        self.assertIsNone(migrated.get_employee_credential("missing-id"))
+        self.assertFalse(migrated.set_employee_credential("missing-id", override))
+        with self.assertRaises(ValueError):
+            migrated.set_employee_credential("E2", "plaintext")
+        self.assertEqual(migrated.get_employee_dashboard_state("E1", old_session)["version"], initial["version"])
+
+        self.assertTrue(existing.set_employee_credential("E1", override))
+        self.assertIsNone(migrated.get_employee_dashboard_state("E1", old_session))
+        revoked_client = EmployeeClient(migrated, "E1", fingerprint=old_session)
+        self.assertEqual(revoked_client.update_employee_checkin("revoked", {}, initial["version"])["code"],
+                         "FORBIDDEN")
+        new_session = sha256(override.encode()).digest()
+        self.assertEqual(migrated.get_employee_dashboard_state("E1", new_session)["data"]["events"],
+                         initial["data"]["events"])
+        self.assertTrue(existing.set_employee_credential("E1", None))
+        reopened = self.client(legacy_credentials=legacy)
+        self.assertIsNone(reopened.get_employee_dashboard_state("E1", new_session))
+        self.assertIsNone(reopened.get_employee_credential("E1"))
+
+    def test_credentials_require_matching_current_roster_record(self):
+        manager = self.client()
+        viewer = self.client()
+        e1_hash = password_hash("e1-test-password")
+        e2_hash = password_hash("e2-test-password")
+        self.assertTrue(manager.set_employee_credential("E1", e1_hash))
+        self.assertTrue(manager.set_employee_credential("E2", e2_hash))
+        fingerprint = sha256(e1_hash.encode()).digest()
+        self.assertIsNone(viewer.get_employee_dashboard_state("E2", fingerprint))
+        self.assertIsNotNone(viewer.get_employee_dashboard_state("E1", fingerprint))
+
+        def introduce_duplicate(document):
+            state = document["state"]
+            duplicate = next(dict(row, name="重复工号") for row in state["employees"] if row["id"] == "E1")
+            state["employees"].append(duplicate)
+            state["version"] += 1
+            return document, None
+
+        manager._store.update(introduce_duplicate)
+        self.assertIsNone(viewer.get_employee_credential("E1"))
+        self.assertIsNone(viewer.get_employee_dashboard_state("E1", fingerprint))
+        self.assertFalse(manager.set_employee_credential("E1", e1_hash))
+
+        def remove_employee(document):
+            state = document["state"]
+            state["employees"] = [row for row in state["employees"] if row["id"] != "E1"]
+            state["version"] += 1
+            return document, None
+
+        manager._store.update(remove_employee)
+        self.assertIsNone(viewer.get_employee_credential("E1"))
+        self.assertIsNone(viewer.get_employee_dashboard_state("E1", fingerprint))
+        session = EmployeeClient(viewer, "E1", fingerprint=fingerprint)
+        self.assertEqual(session.update_employee_checkin("removed", {}, 2)["code"], "FORBIDDEN")
+        self.assertTrue(verify_password("e2-test-password", viewer.get_employee_credential("E2")))
 
     def test_dashboard_reuses_cached_version_and_reloads_after_another_writer(self):
         first, second = self.client(), self.client()
@@ -174,5 +244,5 @@ class PostgreSQLSharedStoreTests(SharedStoreTests):
         with psycopg.connect(self.url) as conn:
             self.assertIsNone(conn.execute("SELECT to_regclass('shixun_workspace')").fetchone()[0])
 
-    def client(self):
-        return SharedScheduleClient(SharedScheduleStore(database_url=self.url))
+    def client(self, **options):
+        return SharedScheduleClient(SharedScheduleStore(database_url=self.url), **options)

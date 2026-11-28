@@ -35,23 +35,20 @@ python -m streamlit run ui/streamlit_app.py
 
 ## 共享工作区的员工账号
 
-沿用 `SHIXUN_DATABASE_URL` 或 `SHIXUN_SQLITE_PATH`，以及店长的 `SHIXUN_TEAM_PASSWORD`。通过 `SHIXUN_EMPLOYEE_PASSWORDS` 配置工号与密码哈希的映射，支持环境变量中的 JSON 对象或 Streamlit secrets 表。
+共享模式使用同一数据库中的 `shixun_employee_credentials` 表。以工号查询启用的账号，表中保存加盐的 PBKDF2-SHA256 密码哈希。共享排班使用原有的 `shixun_workspace` 表，店长口令继续通过 `SHIXUN_TEAM_PASSWORD` 配置。
 
-用下面的命令生成哈希，密码通过隐藏输入读取。
+应用首次读取旧配置时，会导入 `SHIXUN_EMPLOYEE_PASSWORDS` 中匹配员工档案的密码哈希。已有数据库账号优先，迁移成功后可以移除这项旧配置，之后开通、重置和停用只操作数据库。
+
+在网页中用团队口令进入店长工作台，打开「员工名册 → 员工账号管理」。选择当前员工档案后，可以开通、重置密码或停用账号。员工在登录页的「员工通道」使用该工号和密码。
+
+维护者可以在设置了 `SHIXUN_DATABASE_URL` 或 `SHIXUN_SQLITE_PATH` 的终端运行以下命令。开通或重置时通过隐藏输入填写密码。
 
 ```bash
-python -c 'from getpass import getpass; from ui.employee_access import password_hash; print(password_hash(getpass("员工密码 ")))'
+python -m ui.employee_access E1
+python -m ui.employee_access E1 --disable
 ```
 
-将生成值填入本地 `.streamlit/secrets.toml`，例如以下结构。该文件已由 Git 忽略。
-
-```toml
-[SHIXUN_EMPLOYEE_PASSWORDS]
-E1 = "填入生成的哈希"
-E2 = "填入另一位员工的密码哈希"
-```
-
-共享工作区按配置校验每位员工的密码。修改对应哈希后，该员工在下一次页面完整刷新或操作时需要重新登录。
+开通账号、登录和验证会话均核对当前共享数据库里的员工档案。移除档案、重置密码或停用账号后，员工重新加载页面或发起操作时需要重新登录。
 
 验证补班时，选择 11 月 28 日，登记林小满 09:00–11:00 的请假，再依次点击「拒绝补班」和「同意补班」。枢纽店工作日排班覆盖 07:00–19:00，周末覆盖 07:00–21:00，并保留 09:00–11:00 和 14:00–16:00 两个独立班段。
 

@@ -7,7 +7,6 @@ import streamlit as st
 
 from engine import api as engine
 from shared_store import StoreUnavailable
-from ui.employee_access import EmployeeClient
 from ui.engine_preview import preview_candidate
 from workflow.deepseek import load_dotenv
 from workflow.agent_runtime import configured_agent
@@ -94,7 +93,7 @@ def show_review(review, names, key):
         st.caption(f"排班负荷参考 {profile['workload_score']} / 100，综合周工时、连续工作、休息间隔和本人精力反馈。")
 
 
-def employee_leave_chat(client, state, employee_id, day, save_action):
+def employee_leave_chat(actions, state, employee_id, day, save_action):
     key = f"leave_conversation_{employee_id}_{day}"
     st.caption(f"当前日期按 {day} 理解，你可以说明“明天”或具体日期。")
     message = st.text_area("说说你的请假安排", key=key,
@@ -124,12 +123,12 @@ def employee_leave_chat(client, state, employee_id, day, save_action):
         st.info("班表已更新，请重新整理并核对请假单。")
         return
     if st.button("确认提交请假", type="primary"):
-        save_action(EmployeeClient(client, employee_id).submit_leave_event, state["version"], payload)
+        save_action(actions.submit_leave_event, state["version"], payload)
         st.session_state.pop(draft_key, None)
         st.rerun()
 
 
-def employee_checkin(client, state, employee_id, day, save_action):
+def employee_checkin(actions, state, employee_id, day, save_action):
     current = state.get("employee_checkins", {}).get(employee_id, {}).get(week_start(day), {})
     with st.expander("我的本周状态与补班意愿"):
         st.caption("这些反馈会用于本周的补班推荐，你可以随时更新。")
@@ -143,12 +142,12 @@ def employee_checkin(client, state, employee_id, day, save_action):
             submitted = st.form_submit_button("更新本周状态", type="primary")
         if submitted:
             with st.spinner("正在更新状态和候选顺位…"):
-                save_action(EmployeeClient(client, employee_id).update_employee_checkin, state["version"],
+                save_action(actions.update_employee_checkin, state["version"],
                             dict(day=day, energy=energy, mood=mood, willingness=willingness, note=note))
             st.rerun()
 
 
-def employee_invitations(client, state, employee_id, save_action):
+def employee_invitations(actions, state, employee_id, save_action):
     invitations = [row for row in state["invitations"] if row["employee_id"] == employee_id and row["status"] == "pending"]
     if not invitations:
         return
@@ -179,7 +178,7 @@ def employee_invitations(client, state, employee_id, save_action):
             st.info("班表已更新，请重新整理回复。")
             continue
         if st.button("确认回复", key=key + "_confirm", type="primary"):
-            save_action(EmployeeClient(client, employee_id).reply_to_invitation, state["version"], invitation["id"],
+            save_action(actions.reply_to_invitation, state["version"], invitation["id"],
                         draft["answer"], reason=message, start_at=draft.get("start_at"), end_at=draft.get("end_at"))
             st.session_state.pop(key + "_draft", None)
             st.rerun()
