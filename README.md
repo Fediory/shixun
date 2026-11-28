@@ -1,5 +1,17 @@
 # 咖啡店突发请假与动态排班
 
+## 三人协作目录
+
+- `engine/`：成员 A，规则、工时、成本、疲劳度与优化。
+- `workflow/`：成员 B，大模型解析、协商、审批与借调。
+- `ui/`：成员 C，Streamlit、场景、导出、回放及扩展测试。
+- `shared/CONTRACT.md`：统一数据与接口契约，由团队指定集成人维护。
+- `top_level.py`：公共接口骨架，当前明确返回 NOT_IMPLEMENTED，后续统一接入业务；现有 CLI 仍可直接运行。
+
+各成员只修改自己的目录，使用 `feature/engine`、`feature/workflow`、`feature/ui` 等独立分支提交 PR。公共文件改动先协商，由集成人统一合并。每人在自己的 clone 中开发，避免共用同一工作目录切换分支。文件夹是协作边界，不是权限隔离；当前未配置 GitHub 分支保护或目录级访问限制。
+
+各目录 README 包含任务及接口职责；详细约定见 [shared/CONTRACT.md](shared/CONTRACT.md)。
+
 Python 3.7+，仅使用标准库，无需安装依赖。当前为单进程、串行操作的 CLI 基础原型，尚未接入大模型或真实消息渠道。
 
 ## 快速开始
