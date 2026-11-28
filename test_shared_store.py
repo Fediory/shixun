@@ -59,6 +59,20 @@ class SharedStoreTests(TestCase):
             self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
             self.assertEqual(reopened.get_revision(), 2)
 
+    def test_dashboard_reuses_cached_version_and_reloads_after_another_writer(self):
+        first, second = self.client(), self.client()
+        initial = first.get_dashboard_state()
+        initial["data"]["employees"].clear()
+        with mock.patch("top_level._projection", side_effect=AssertionError("unchanged revision")):
+            self.assertTrue(first.get_dashboard_state()["data"]["employees"])
+            self.assertEqual(first.get_preview_state(displayed_version=initial["version"])["version"],
+                             initial["version"])
+        changed = leave(second, "cache-leave", initial["version"])
+        self.assertTrue(changed["ok"])
+        latest = first.get_dashboard_state()
+        self.assertEqual(latest["version"], changed["version"])
+        self.assertEqual(latest["data"]["events"], changed["data"]["events"])
+
     def test_legacy_workspace_restores_history_without_replacing_user_data(self):
         former = LocalDemoClient()
         self.assertTrue(leave(former, "existing-leave", 0)["ok"])

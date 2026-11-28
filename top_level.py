@@ -177,7 +177,7 @@ class LocalDemoClient:
             return result(True, OK, "已加载本地排班。", self._state["version"],
                           _projection(self._state, self._history))
 
-    def get_preview_state(self):
+    def get_preview_state(self, *, displayed_version=None):
         with self._lock:
             return _preview_state(self._state)
 
@@ -311,6 +311,8 @@ class SharedScheduleClient(LocalDemoClient):
     def __init__(self, store):
         self._lock = RLock()
         self._store = store
+        self._dashboard = None
+        self._dashboard_state = None
 
     def _initialize(self):
         self._store.initialize(lambda: _seed("normal"), restore_workspace_week)
@@ -321,14 +323,23 @@ class SharedScheduleClient(LocalDemoClient):
 
     def get_dashboard_state(self):
         self._initialize()
-        document = self._store.read()
-        state = document["state"]
-        return result(True, OK, "已加载团队排班。", state["version"],
-                      _projection(state, document["history"]))
+        with self._lock:
+            revision = self._dashboard["version"] if self._dashboard is not None else None
+            document = self._store.read_if_changed(revision)
+            if document is not None:
+                state = document["state"]
+                self._dashboard = result(True, OK, "已加载团队排班。", state["version"],
+                                         _projection(state, document["history"]))
+                self._dashboard_state = state
+            return deepcopy(self._dashboard)
 
-    def get_preview_state(self):
-        self._initialize()
-        return _preview_state(self._store.read()["state"])
+    def get_preview_state(self, *, displayed_version=None):
+        with self._lock:
+            if (displayed_version is not None and self._dashboard is not None
+                    and self._dashboard["version"] == displayed_version):
+                return _preview_state(self._dashboard_state)
+            self._initialize()
+            return _preview_state(self._store.read()["state"])
 
     def _run(self, command):
         if not command.get("request_id") or command.get("expected_version") is None:

@@ -185,8 +185,8 @@ def employee_invitations(client, state, employee_id, save_action):
             st.rerun()
 
 
-def manager_assistant(client, day, names, store_id, save_action):
-    state = client.get_preview_state()
+def manager_assistant(client, day, names, store_id, save_action, displayed_version=None):
+    state = client.get_preview_state(displayed_version=displayed_version)
     st.subheader("未来七天排班检查")
     st.caption(f"从 {day} 起检查岗位缺口、连续工作和员工休息意愿。班表或反馈变化后自动更新。")
     model = agent_model()

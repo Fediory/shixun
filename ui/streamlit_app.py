@@ -7,6 +7,7 @@ import os
 import json
 from pathlib import Path
 import sys
+from time import monotonic
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -979,13 +980,13 @@ def show_replay(data, names, current_day):
                 timeline(snapshot["schedule"], snapshot["gaps"], names, day)
 
 
-def show_engine_preview(client, selected_day):
+def show_engine_preview(client, selected_day, version):
     from engine.api import detect_gaps, find_candidates
     from engine.coverage import active_leaves, effective_shifts
     from ui.engine_preview import display_period, preview_candidate, summarize, violation_text
 
     try:
-        state = client.get_preview_state()
+        state = client.get_preview_state(displayed_version=version)
     except StoreUnavailable as error:
         st.warning(str(error))
         return
@@ -1213,7 +1214,7 @@ def show_employee_workspace(client, response, employee_id):
         st.error("该员工账号当前不可用，请重新登录。")
         st.button("返回登录")
         return
-    state = None if isinstance(client, MockClient) else client.get_preview_state()
+    state = None if isinstance(client, MockClient) else client.get_preview_state(displayed_version=version)
     schedule = data["schedule"] if state is None else state["shifts"]
     completed = data.get("historical_schedule", []) if state is None else state.get("historical_schedule", [])
     own_history = [row for row in completed if row["employee_id"] == employee_id]
@@ -1289,25 +1290,23 @@ def show_employee_workspace(client, response, employee_id):
             st.caption("请假已登记，补班进度与店长工作台同步。")
 
 
-@st.fragment(run_every="15s")
-def resume_expired_invitations(client, version, invitations):
-    now = datetime.now(TZ)
-    for row in invitations:
-        if row.get("status") != "pending" or not row.get("expires_at"):
-            continue
-        expires = datetime.fromisoformat(row["expires_at"])
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=TZ)
-        if expires < now:
-            save_action_result(client.expire_invitations, version)
-            st.rerun()
-
-
 @st.fragment(run_every="8s")
-def sync_workspace(client, displayed_version):
+def sync_workspace(client, displayed_version, invitations, first_poll_at):
+    if monotonic() < first_poll_at:
+        return
     try:
         if client.get_revision() != displayed_version:
             st.rerun()
+        now = datetime.now(TZ)
+        for invitation in invitations:
+            if invitation.get("status") != "pending" or not invitation.get("expires_at"):
+                continue
+            expires = datetime.fromisoformat(invitation["expires_at"])
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=TZ)
+            if expires < now:
+                save_action_result(client.expire_invitations, displayed_version)
+                st.rerun()
     except StoreUnavailable:
         st.caption("共享连接暂不可用，正在等待重新连接。")
 
@@ -1398,7 +1397,7 @@ def show_schedule(data, client, version, names, day, active, store_name):
                          engine=not isinstance(client, MockClient))
     with tasks:
         try:
-            state = None if isinstance(client, MockClient) else client.get_preview_state()
+            state = None if isinstance(client, MockClient) else client.get_preview_state(displayed_version=version)
         except StoreUnavailable as error:
             st.warning(str(error))
             return
@@ -1602,9 +1601,7 @@ def main():
     data = response["data"]
     version = response["version"]
     if not isinstance(client, MockClient):
-        resume_expired_invitations(client, version, data.get("invitations", []))
-        if is_shared:
-            sync_workspace(client, version)
+        sync_workspace(client, version, data.get("invitations", []), monotonic() + 7)
     if employee_id:
         try:
             show_employee_workspace(client, response, employee_id)
@@ -1755,11 +1752,11 @@ def main():
     elif page == "事件回放":
         show_replay(data, names, date)
     elif page == "试排补班":
-        show_engine_preview(client, date)
+        show_engine_preview(client, date, version)
     elif page == "排班助手":
         from ui.agent_panel import manager_assistant
 
-        manager_assistant(client, date, names, store_id, save_action_result)
+        manager_assistant(client, date, names, store_id, save_action_result, version)
 
 
 if __name__ == "__main__":
