@@ -52,11 +52,11 @@ class OfflineIntegrationTests(unittest.TestCase):
         order, = complete["data"]["change_orders"]
         metrics = complete["data"]["metrics"]
         self.assertEqual(metrics, order["metrics"])
-        self.assertEqual(metrics["replacement_increment"], 6600)
+        self.assertEqual(metrics["replacement_increment"], 7920)
         daily = complete["data"]["payroll_by_date"]
-        self.assertEqual(daily["2026-11-28"]["metrics"]["replacement_increment"], 6600)
+        self.assertEqual(daily["2026-11-28"]["metrics"]["replacement_increment"], 7920)
         self.assertEqual(daily["2026-11-29"]["metrics"]["replacement_increment"], 0)
-        self.assertEqual(metrics["change_from_original"], -1400)
+        self.assertEqual(metrics["change_from_original"], -80)
         self.assertEqual(self._reply(second, "yes"), complete)
 
     def test_leave_must_be_inside_an_assigned_shift(self):

@@ -53,7 +53,7 @@ class SharedStoreTests(TestCase):
             self.assertEqual(current["version"], 2)
             self.assertEqual(current["data"]["gaps"], [])
             self.assertEqual(len(current["data"]["change_orders"]), 1)
-            self.assertEqual(current["data"]["metrics"]["replacement_increment"], 6000)
+            self.assertEqual(current["data"]["metrics"]["replacement_increment"], 7200)
             self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
             self.assertEqual(reopened.get_revision(), 2)
 

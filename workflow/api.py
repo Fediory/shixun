@@ -695,7 +695,8 @@ def _employee_hours(state, employee_id, week_date=None):
 
 def _candidate_cost(state, employee_id, gap):
     employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), {})
-    return float(employee.get("rate", employee.get("hourly_rate", 0)) or 0) * _duration(gap)
+    return (float(employee.get("rate", employee.get("hourly_rate", 0)) or 0) * _duration(gap)
+            * state.get("rules", {}).get("cost_rules", {}).get("cover_multiplier", 1))
 
 
 def _update_metrics(state, engine_api, stage="final"):
@@ -771,7 +772,8 @@ def _append_shift(state, shift):
 def _make_shift(gap, employee_id, shift_id, state):
     if "start_at" in gap:
         return dict({key: gap[key] for key in ("store_id", "role", "start_at", "end_at")},
-                    id=shift_id, employee_id=employee_id, status="confirmed")
+                    id=shift_id, employee_id=employee_id, status="confirmed",
+                    pay_multiplier=state.get("rules", {}).get("cost_rules", {}).get("cover_multiplier", 1))
     shift = {
         "id": shift_id,
         "employee_id": employee_id,
@@ -897,7 +899,11 @@ def _shift_cost(state, shift):
     employee_id = _employee_id(shift)
     employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), {})
     rate = employee.get("rate", employee.get("hourly_rate", 0)) or 0
-    return float(rate) * _duration(shift)
+    if "start_at" in shift and type(rate) is int:
+        from engine.costs import cover_payroll
+        start, end = _timestamps(shift)
+        return cover_payroll(rate, end - start, shift.get("pay_multiplier", 1))
+    return float(rate) * _duration(shift) * shift.get("pay_multiplier", 1)
 
 
 def _next_id(rows, prefix):

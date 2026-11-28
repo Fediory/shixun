@@ -74,6 +74,7 @@ def show_review(review, names, key):
         with st.expander("本次智能体调用记录"):
             for item in review["tool_trace"]:
                 st.write(f"{'完成' if item['ok'] else '需调整'} · {item['label']}")
+    st.caption("补班费用包含 20% 补贴；仅按实际确认的补班时段计薪。")
     rows = review["candidates"]
     if not rows:
         st.info("当前没有愿意且符合条件的本店候选，可继续借调。")
@@ -155,6 +156,14 @@ def employee_invitations(client, state, employee_id, save_action):
     for invitation in invitations:
         gap = events[invitation["event_id"]]["gap"]
         st.write(f"{gap['start_at'][:10]} · {gap['start_at'][11:16]}–{gap['end_at'][11:16]}")
+        from engine.costs import cover_multiplier, cover_payroll
+        from engine.hours import interval
+        employee = next(row for row in state["employees"] if row["id"] == employee_id)
+        factor = cover_multiplier(state)
+        left, right = interval(gap)
+        rate = employee["hourly_rate"]
+        amount = cover_payroll(rate, right - left, factor)
+        st.caption(f"补班按 {factor:g} 倍计薪 · 基础时薪 ¥{rate/100:.2f} · 补班时薪 ¥{rate*factor/100:.2f} · 整班合计 ¥{amount/100:.2f}")
         key = "invitation_reply_" + invitation["id"]
         message = st.text_input("你能来吗？", key=key, placeholder="可以，10点以后能来。", max_chars=500)
         if st.button("整理我的回复", key=key + "_parse"):
@@ -171,6 +180,11 @@ def employee_invitations(client, state, employee_id, save_action):
         summary = "这次无法补班" if draft["answer"] == "no" else (
             f"可以补班 {draft['start_at'][11:16]}–{draft['end_at'][11:16]}")
         st.write(summary)
+        if draft["answer"] == "yes":
+            left, right = interval(draft)
+            accepted_pay = cover_payroll(rate, right - left, factor)
+            base_pay = cover_payroll(rate, right - left, 1)
+            st.caption(f"本次补班 ¥{accepted_pay/100:.2f} = 基础工资 ¥{base_pay/100:.2f} + 补贴 ¥{(accepted_pay-base_pay)/100:.2f}")
         if draft["answer"] == "yes" and (draft["start_at"] != gap["start_at"] or draft["end_at"] != gap["end_at"]):
             st.caption("剩余时段会继续寻找其他人补班。")
         if draft["version"] != state["version"]:

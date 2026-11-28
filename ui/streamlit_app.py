@@ -253,7 +253,7 @@ def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview
         windows = "、".join(period(row) for row in scope.get("periods", [scope]))
         st.caption(f"{location}{day} · {windows} · 按时薪和计划出勤时长计算")
     with st.expander("工资怎么算"):
-        st.caption("每人小计 = 时薪 × 计薪时长。请假时段从计薪时长中扣除。")
+        st.caption("每人小计 = 基础时薪 × 计薪时长 + 补班补贴；补班按 1.2 倍计薪，即额外补贴 20%。请假时段从计薪时长中扣除。")
         field = "hours_by_employee" if engine else "paid_hours_by_employee"
         hours = current.get(field)
         if hours is not None:
@@ -268,9 +268,11 @@ def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview
                     subtotal = payroll(rate, timedelta(hours=paid_hours))
                 else:
                     subtotal = rate * paid_hours
-                rows.append((employee["name"], f"{money(rate)}/小时", f"{paid_hours:g} 小时", money(subtotal)))
+                subsidy = current.get("subsidy_by_employee", {}).get(employee["id"], 0)
+                subtotal = current.get("cost_by_employee", {}).get(employee["id"], subtotal)
+                rows.append((employee["name"], f"{money(rate)}/小时", f"{paid_hours:g} 小时", money(subsidy), money(subtotal)))
             if rows:
-                st.html(table(("员工", "时薪", "计薪时长", "小计"), rows, "payroll-table"))
+                st.html(table(("员工", "基础时薪", "计薪时长", "补班补贴", "小计"), rows, "payroll-table"))
             else:
                 st.write("这个时段暂无计薪班次。")
         st.html(table(("排班阶段", "计划出勤工资"), [
@@ -319,7 +321,7 @@ def order_content(order, names):
         f"<p>事件 {escape(order['event_id'])}　规则 {escape(order.get('rule_version', '—'))}</p>"
         f"{costs}<p>补位增加 {money(metrics.get('replacement_increment'))}　"
         f"相对原计划 {money(metrics.get('change_from_original'))}</p>"
-        f"<h3>有变化的员工工时（小时）</h3>{hours_table}{''.join(schedules)}"
+        f"<p>补班工资含20%补贴；原排班按基础时薪计算。</p><h3>有变化的员工工时（小时）</h3>{hours_table}{''.join(schedules)}"
         f"<h3>候选顺序</h3>{ranking}<h3>排除依据</h3>{exclusions}<h3>操作日志</h3>{logs}"
     )
 
@@ -455,7 +457,7 @@ def show_events(client, version, data, names, active, state):
             current = next((row for row in order if row["employee_id"] == employee_id), None)
             if current:
                 st.markdown(f"**等候{candidate}回复 · 第 {current['rank']} 顺位**")
-                st.caption(f"时薪 {money(current['hourly_rate'])}/小时 · 补这班 {money(current['cost'])}")
+                st.caption(f"基础时薪 {money(current['hourly_rate'])}/小时 · 补这班 {money(current['cost'])}（含补班补贴）")
                 skipped = [row for row in order if row["rank"] < current["rank"] and row["reasons"]]
                 for row in skipped:
                     name = names.get(row["employee_id"], row["employee_id"])
@@ -1053,6 +1055,7 @@ def show_week_chart(data, days, store_id):
         employee = employees.get(eid, {})
         rate = employee.get("hourly_rate")
         total_hours = 0
+        total_pay = 0
         cells = []
         for day in days:
             shifts = shifts_by_day[day].get(eid, [])
@@ -1063,11 +1066,15 @@ def show_week_chart(data, days, store_id):
             daily_hours[day] += hours
             if hours and rate is None:
                 daily_costs[day] = None
-            elif daily_costs[day] is not None:
-                daily_costs[day] += round(hours * (rate or 0))
+            if rate is not None:
+                from engine.costs import schedule_payroll
+                day_pay = schedule_payroll(shifts, {eid: rate})["cost"]
+                if daily_costs[day] is not None:
+                    daily_costs[day] += day_pay
+                total_pay += day_pay
             total_hours += hours
             cells.append(f"<td>{track(shifts, day)}</td>")
-        total_cost = money(round(total_hours * rate)) if rate is not None else "—"
+        total_cost = money(total_pay) if rate is not None else "—"
         rows.append(
             f'<tr><th scope="row">{escape(employee.get("name", eid))}</th>{"".join(cells)}'
             f'<td class="weekly-total"><strong>{total_hours:g} 小时</strong><span>{total_cost}</span></td></tr>'

@@ -46,7 +46,7 @@ def _seed(scenario):
     return state
 
 
-def _event_view(event, employees, leaves):
+def _event_view(event, employees, leaves, multiplier=1):
     row = dict(event, **event["gap"])
     row["reason"] = leaves.get(event.get("source_leave_id"), {}).get("reason", "")
     order = []
@@ -54,7 +54,7 @@ def _event_view(event, employees, leaves):
         eid = invitation["employee_id"]
         if invitation["answer"] == "no":
             order.append(dict(employee_id=eid, hourly_rate=employees[eid]["hourly_rate"],
-                              cost=round(employees[eid]["hourly_rate"] * _hours(row)),
+                              cost=round(employees[eid]["hourly_rate"] * _hours(row) * multiplier),
                               reasons=[invitation["reason"] or "已拒绝"]))
     for candidate in event.get("ranking", []):
         eid = candidate["employee_id"]
@@ -97,7 +97,7 @@ def _projection(state, history):
     employees = {row["id"]: row for row in state["employees"]}
     leaves = {row["id"]: row for row in state["leaves"]}
     schedule = [row for row in state["shifts"] if row["store_id"] == scope["store_id"]]
-    events = [_event_view(row, employees, leaves) for row in state["events"]]
+    events = [_event_view(row, employees, leaves, state["rules"].get("cost_rules", {}).get("cover_multiplier", 1)) for row in state["events"]]
     for event in events:
         if event["status"] == "pending_transfer":
             ranked = engine.find_candidates(state, dict(event["gap"], allow_cross_store=True))

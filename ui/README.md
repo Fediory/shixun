@@ -90,3 +90,7 @@ python -m unittest discover -s ui/tests -v
 python -m unittest discover -q
 python -m unittest discover -s ui/tests -q
 ```
+
+## 临时补班补贴
+
+当前演示规则为原时薪的1.2倍，即基础工资加20%补贴。本店补班和跨店借调均按实际确认的补班时段计薪；普通班次保持原时薪。员工邀请及回复草稿展示金额，候选排序、试排、日/周工资和变更单使用同一计算口径。E2每小时30元，补两小时共72元，补一小时共36元。倍率保存在新补班记录中。

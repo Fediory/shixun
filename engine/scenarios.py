@@ -328,6 +328,6 @@ def make_store_scenario(with_leave=True):
                 service=dict(skills=['service']),
             ),
             coverage_requirements=demand,
-            cost_rules=dict(currency='CNY', hourly_rate_unit='fen'),
+            cost_rules=dict(currency='CNY', hourly_rate_unit='fen', cover_multiplier=1.2),
         ),
     )

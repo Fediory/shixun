@@ -4,7 +4,7 @@ import math
 from collections import defaultdict
 from datetime import timedelta
 
-from .costs import calculate_metrics, payroll
+from .costs import calculate_metrics, payroll, cover_multiplier, cover_payroll
 from .coverage import active_leaves, detect_gaps as _detect_gaps, effective_shifts
 from .hours import (
     active_shifts, as_hours, calculate_weekly_hours, employee_week_durations,
@@ -130,14 +130,14 @@ def _candidate_pool(state, gap):
             excluded.append(dict(employee_id=eid, violations=[_violation(
                 'OTHER_STORE', '外店员工需走借调流程', store_id=employee['store_id'])]))
             continue
-        assignment = dict(target, employee_id=eid)
+        assignment = dict(target, employee_id=eid, pay_multiplier=cover_multiplier(state))
         checked = validate_assignment(state, assignment)
         if not checked['valid']:
             excluded.append(dict(employee_id=eid, violations=checked['violations']))
             continue
         _, durations = employee_week_durations(state, eid, zone)
         weekly = {week: as_hours(durations.get(week, timedelta())) for week in weeks}
-        cost = payroll(employee['hourly_rate'], end - start)
+        cost = cover_payroll(employee['hourly_rate'], end - start, cover_multiplier(state))
         ranked.append(dict(employee_id=eid, assignment=assignment, cost=cost,
                            weekly_hours=sum(weekly.values()), weekly_hours_by_week=weekly,
                            requires_transfer=external))

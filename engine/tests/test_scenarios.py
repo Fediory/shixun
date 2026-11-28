@@ -67,5 +67,5 @@ class StoreScenarioTests(unittest.TestCase):
         resolved = dict(state, shifts=state['shifts'] + [dict(proposal, status='confirmed', id='accepted')])
         self.assertEqual(detect_gaps(resolved), [])
         metrics = calculate_metrics(resolved)
-        self.assertEqual(metrics['replacement_increment'], 6000)
-        self.assertEqual(metrics['change_from_original'], -2000)
+        self.assertEqual(metrics['replacement_increment'], 7200)
+        self.assertEqual(metrics['change_from_original'], -800)
