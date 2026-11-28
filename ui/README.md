@@ -12,7 +12,7 @@
 
 ## 对外契约
 
-仅调用根目录 top_level.py 的公开函数；禁止直接修改 JSON、直接调用 app.save 或导入 engine/workflow 私有实现。初期可在本目录创建 mock_client.py 提供符合 shared/CONTRACT.md 的模拟响应。当前 top_level 为契约骨架，会明确返回 NOT_IMPLEMENTED，不代表功能已接通。
+看板的操作通过 top_level.LocalDemoClient 进入本地工作流和引擎，各浏览器会话独立。mock_client.py 提供旧模拟场景，供单独测试界面。
 
 ## 独立开发
 
@@ -27,9 +27,9 @@ python -m pip install -r ui/requirements.txt
 python -m streamlit run ui/streamlit_app.py
 ```
 
-打开网页后点击「以演示店长登录」，即可使用本会话的模拟数据。加载「拒绝后顺延」，提交小李 07:00–11:00 的请假，依次点击「拒绝补班」和「同意补班」。点击时间轴上的缺口可跳到对应的待处理事件。补位后，在「今日班表」展开这次变更单即可下载 HTML 单据。在「事件回放」按受影响的排班日期筛选，点击事件标题可展开处理记录和当时班表。
+打开网页后点击「以演示店长登录」，即可使用本会话的 SQLite 模拟数据。提交小李 07:30–11:30 的请假，依次点击「拒绝补班」和「同意补班」。点击时间轴上的缺口可跳到对应的待处理事件。补位后，在「今日班表」展开这次变更单即可下载 HTML 单据。在「事件回放」按受影响的排班日期筛选，点击事件标题可展开处理记录和当时班表。
 
-联调时设置环境变量 `SHIXUN_UI_BACKEND=top_level` 后重启 Streamlit。
+默认离线联调，外部模型调用关闭。设置环境变量 `SHIXUN_UI_BACKEND=mock` 并重启可切换到旧的界面模拟客户端。
 
 ```bash
 python -m unittest -v

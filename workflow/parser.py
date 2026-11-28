@@ -128,13 +128,24 @@ def _from_mapping(payload, context):
 
     start_value = _first(nested, "start", "start_time", "start_at")
     end_value = _first(nested, "end", "end_time", "end_at")
+    if context.get("allow_minutes") and nested.get("start_at") and nested.get("end_at"):
+        try:
+            start, end = (datetime.fromisoformat(str(nested[key]).replace("Z", "+00:00"))
+                          for key in ("start_at", "end_at"))
+            if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+                raise ValueError
+        except ValueError:
+            return fields, ["开始和结束时间必须带时区，且结束晚于开始。"]
+        fields.update(start_at=start.isoformat(), end_at=end.isoformat(),
+                      start=start.hour + start.minute / 60, end=end.hour + end.minute / 60)
+        start_value = end_value = None
     if start_value is not None:
-        start, start_error = _parse_hour(start_value)
+        start, start_error = _parse_hour(start_value, context.get("allow_minutes", False))
         if start_error:
             return fields, [start_error]
         fields["start"] = start
     if end_value is not None:
-        end, end_error = _parse_hour(end_value)
+        end, end_error = _parse_hour(end_value, context.get("allow_minutes", False))
         if end_error:
             return fields, [end_error]
         fields["end"] = end
@@ -170,7 +181,7 @@ def _from_text(text, context):
     elif parsed_date:
         fields["date"] = parsed_date
 
-    times = _time_from_text(text)
+    times = _time_from_text(text, context.get("allow_minutes", False))
     if times is None:
         if _looks_like_time_range(text):
             errors.append("时间范围格式无效，请使用 7点到11点 或 07:00-11:00。")
@@ -332,7 +343,7 @@ def _context_date(context):
         return date.today()
 
 
-def _time_from_text(text):
+def _time_from_text(text, allow_minutes=False):
     # Remove calendar dates before looking for ``start-end``.  Otherwise a
     # date such as ``2026-11-30`` is itself indistinguishable from a short
     # time range to the generic hyphenated-range expression.
@@ -345,21 +356,43 @@ def _time_from_text(text):
         r"(?<!\d)(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*"
         r"(?:到|至|[-~～—–])\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?"
     )
+    if allow_minutes:
+        chinese = dict(zip("零一二三四五六七八九", range(10)))
+        chinese["两"] = 2
+
+        def chinese_hour(match):
+            hour = match[1]
+            tens, mark, units = hour.partition("十")
+            value = 10 * chinese.get(tens, 1) + chinese.get(units, 0) if mark else chinese[hour]
+            return str(value) + match[2]
+
+        cleaned = re.sub(r"([零一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])(点|时)",
+                         chinese_hour, cleaned)
+        cleaned = re.sub(r"([0-9]{1,2})\s*(?:点|时)\s*(半|[0-9]{1,2}分)",
+                         lambda m: "%s:%02d" % (m[1], 30 if m[2] == "半" else int(m[2][:-1])), cleaned)
     match = pattern.search(cleaned)
     if not match:
         return None
     start_hour, start_minute, end_hour, end_minute = match.groups()
-    if (start_minute or end_minute) and (start_minute != "00" or end_minute != "00"):
-        return None
-    start, end = int(start_hour), int(end_hour)
-    return start, end
+    start, start_error = _parse_hour(start_hour + ":" + (start_minute or "00"), allow_minutes)
+    end, end_error = _parse_hour(end_hour + ":" + (end_minute or "00"), allow_minutes)
+    return None if start_error or end_error else (start, end)
 
 
 def _looks_like_time_range(text):
     return bool(re.search(r"\d{1,2}\s*(?:点|时|:|到|至|[-~～—–])", text))
 
 
-def _parse_hour(value):
+def _parse_hour(value, allow_minutes=False):
+    if allow_minutes:
+        if type(value) in (int, float) and 0 <= value <= 24:
+            return value, None
+        match = re.fullmatch(r"(?:\d{4}-\d{2}-\d{2}T)?(\d{1,2})(?::([0-5]\d))?(?::00)?(?:[+-]\d{2}:\d{2}|Z)?(?:点|时)?", str(value).strip())
+        if match:
+            hours = int(match[1]) + int(match[2] or 0) / 60
+            if hours <= 24:
+                return hours, None
+        return None, "请使用 00:00 到 24:00 之间的有效时间。"
     if isinstance(value, bool):
         return None, "时间必须是 0 到 24 点之间的整点。"
     if isinstance(value, (int, float)):
@@ -389,7 +422,7 @@ def _parse_hour(value):
 
 def _validate_fields(fields):
     errors = []
-    if "start" in fields and "end" in fields:
+    if "start_at" not in fields and "start" in fields and "end" in fields:
         if fields["start"] >= fields["end"]:
             errors.append("结束时间必须晚于开始时间。")
     for key in ("start", "end"):

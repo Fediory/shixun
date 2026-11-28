@@ -10,7 +10,7 @@ import copy
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .contracts import (
     CONSTRAINT_VIOLATION,
@@ -115,7 +115,11 @@ def _submit_leave(state, command, engine_api):
         request_payload = payload
         message = payload if isinstance(payload, str) else None
     context.setdefault("employees", state.get("employees", []))
-    context.setdefault("today", command.get("today", datetime.now().strftime("%Y-%m-%d")))
+    canonical = "coverage_requirements" in state.get("rules", {})
+    today = state.get("as_of", datetime.now().isoformat())[:10]
+    context.setdefault("today", command.get("today", today))
+    if canonical:
+        context["allow_minutes"] = True
 
     parsed = parse_leave_message(request_payload, context)
     if not parsed.get("ok"):
@@ -143,12 +147,23 @@ def _submit_leave(state, command, engine_api):
         "source_message": fields.get("source_message", parsed.get("source_message", "")),
         "status": "accepted",
     }
+    if canonical:
+        for key in ("date", "start", "end"):
+            leave.pop(key)
+        if "start_at" in fields:
+            leave.update(start_at=fields["start_at"], end_at=fields["end_at"])
+        else:
+            offset = datetime.fromisoformat(state["as_of"]).tzinfo
+            day = datetime.fromisoformat(fields["date"]).replace(tzinfo=offset)
+            leave.update(start_at=(day + timedelta(hours=fields["start"])).isoformat(),
+                         end_at=(day + timedelta(hours=fields["end"])).isoformat())
     state.setdefault("leaves", []).append(leave)
 
     affected = []
     new_schedule = []
     for shift in schedule:
-        if _employee_id(shift) != employee_id or not _overlap(shift, leave):
+        if (_employee_id(shift) != employee_id or not _overlap(shift, leave)
+                or (canonical and shift["status"] not in ("scheduled", "confirmed", "in_progress"))):
             new_schedule.append(shift)
             continue
         gap = _intersection(shift, leave)
@@ -156,7 +171,26 @@ def _submit_leave(state, command, engine_api):
         new_schedule.extend(_split_shift(shift, leave))
     _set_schedule(state, new_schedule)
 
-    if not affected:
+    if canonical:
+        originals = state["snapshots"]["original"]
+        after_leave = originals
+        for request in state["leaves"]:
+            if request.get("status") in ("withdrawn", "cancelled", "rejected"):
+                continue
+            after_leave = [piece for row in after_leave
+                           for piece in (_split_shift(row, request)
+                                         if _employee_id(row) == _employee_id(request) and _overlap(row, request)
+                                         else [row])]
+        state["snapshots"]["after_leave"] = after_leave
+        # Create events only for uncovered roles affected by the new absence.
+        detect = getattr(engine_api, "detect_gaps", None)
+        if detect:
+            uncovered = detect(state)
+            affected = [(dict(_intersection(gap, actual), missing=1), row)
+                        for gap, row in affected for actual in uncovered
+                        if (actual["store_id"], actual["role"]) == (gap["store_id"], gap["role"])
+                        and _overlap(gap, actual)]
+    elif not affected:
         affected = [({
             "date": fields["date"],
             "start": fields["start"],
@@ -303,8 +337,15 @@ def _assign_transfer(state, command, engine_api):
     employee_id = payload.get("employee_id") or payload.get("employee")
     if not employee_id:
         return NEEDS_INPUT, "transfer employee_id is required", {"questions": ["Provide the employee to transfer."]}, False
-    if payload.get("confirmed") is False:
+    canonical = "start_at" in event["gap"]
+    if payload.get("confirmed") is False or (canonical and payload.get("confirmed") is not True):
         return NEEDS_INPUT, "transfer requires explicit employee confirmation", {"questions": ["Confirm the transfer employee and shift."]}, False
+    if canonical:
+        source = next((row.get("store_id") for row in state["employees"]
+                       if _employee_id(row) == employee_id), None)
+        if not source or source == event["gap"]["store_id"]:
+            return CONSTRAINT_VIOLATION, "请选择其他门店的员工。", {}, False
+        payload = dict(payload, source_store_id=source, destination_store_id=event["gap"]["store_id"])
     assignment = copy.deepcopy(event["gap"])
     assignment.update({
         "employee_id": employee_id,
@@ -388,8 +429,13 @@ def _refresh_pending_events(state, engine_api, exclude=None):
             continue
         if event.get("status") == "negotiating":
             candidate = event.get("candidate")
-            if candidate and _candidate_block_reason(state, candidate, event.get("gap", {}), ignore_event=event.get("id")):
-                _refresh_event(state, event, engine_api, reason="schedule changed")
+            gap = event.get("gap", {})
+            if candidate:
+                blocked = _candidate_block_reason(state, candidate, gap, ignore_event=event.get("id"))
+                if "start_at" in gap:
+                    blocked = not _valid_validation(engine_api.validate_assignment(state, dict(gap, employee_id=candidate)))
+                if blocked:
+                    _refresh_event(state, event, engine_api, reason="schedule changed")
 
 
 def _refresh_event(state, event, engine_api, reason="refresh"):
@@ -398,11 +444,12 @@ def _refresh_event(state, event, engine_api, reason="refresh"):
             invitation.update({"status": "invalidated", "reason": reason})
     event["status"] = "pending_solve"
     raw = engine_api.find_candidates(copy.deepcopy(state), copy.deepcopy(event["gap"]))
+    excluded = []
     if isinstance(raw, dict):
+        excluded = copy.deepcopy(raw.get("excluded", []))
         raw = raw.get("candidates", raw.get("ranking", raw.get("ranked", [])))
     raw = raw or []
     ranking = []
-    excluded = []
     for item in raw:
         candidate = _candidate_entry(item)
         employee_id = candidate.get("employee_id")
@@ -415,8 +462,10 @@ def _refresh_event(state, event, engine_api, reason="refresh"):
         if blocked:
             excluded.append({"employee_id": employee_id, "reasons": [blocked]})
             continue
-        candidate.setdefault("weekly_hours", _employee_hours(state, employee_id, event["gap"].get("date")))
-        candidate.setdefault("cost", _candidate_cost(state, employee_id, event["gap"]))
+        if "weekly_hours" not in candidate:
+            candidate["weekly_hours"] = _employee_hours(state, employee_id, event["gap"].get("date"))
+        if "cost" not in candidate:
+            candidate["cost"] = _candidate_cost(state, employee_id, event["gap"])
         ranking.append(candidate)
     ranking.sort(key=lambda x: (x.get("cost", 0), x.get("weekly_hours", 0), x.get("employee_id", "")))
     event["ranking"], event["excluded"] = ranking, excluded
@@ -480,6 +529,9 @@ def _candidate_entry(item):
 
 def _candidate_block_reason(state, employee_id, gap, ignore_event=None):
     employee = next((x for x in state.get("employees", []) if _employee_id(x) == employee_id), None)
+    if "start_at" in gap:
+        # The engine already checks availability, hours and conflicts on canonical state.
+        return None
     if employee is not None:
         role = gap.get("role")
         if role and employee.get("role") and employee.get("role") != role:
@@ -534,6 +586,9 @@ def _candidate_cost(state, employee_id, gap):
 
 def _update_metrics(state, engine_api, stage="final"):
     metrics = state.setdefault("metrics", {})
+    if "coverage_requirements" in state.get("rules", {}):
+        state["metrics"] = engine_api.calculate_metrics(state)
+        return
     local = _local_metrics(state, _get_schedule(state))
     try:
         external = engine_api.calculate_metrics(copy.deepcopy(state))
@@ -600,6 +655,9 @@ def _append_shift(state, shift):
 
 
 def _make_shift(gap, employee_id, shift_id, state):
+    if "start_at" in gap:
+        return dict({key: gap[key] for key in ("store_id", "role", "start_at", "end_at")},
+                    id=shift_id, employee_id=employee_id, status="confirmed")
     shift = {
         "id": shift_id,
         "employee_id": employee_id,
@@ -615,6 +673,15 @@ def _make_shift(gap, employee_id, shift_id, state):
 
 
 def _split_shift(shift, leave):
+    if "start_at" in shift and "start_at" in leave:
+        start, end = _timestamps(shift)
+        left, right = _timestamps(leave)
+        pieces = []
+        for a, b, suffix in ((start, min(left, end), "L"), (max(right, start), end, "R")):
+            if a < b:
+                pieces.append(dict(shift, id=shift["id"] + suffix,
+                                   start_at=a.isoformat(), end_at=b.isoformat()))
+        return pieces
     start, end = _start(shift), _end(shift)
     leave_start, leave_end = _start(leave), _end(leave)
     pieces = []
@@ -632,7 +699,16 @@ def _copy_interval(source, start, end, suffix):
     return item
 
 
+def _timestamps(row):
+    return tuple(datetime.fromisoformat(row[key].replace("Z", "+00:00")) for key in ("start_at", "end_at"))
+
+
 def _intersection(a, b):
+    if "start_at" in a and "start_at" in b:
+        left, right = _timestamps(a)
+        start, end = _timestamps(b)
+        return dict(store_id=a["store_id"], role=a["role"], missing=1,
+                    start_at=max(left, start).isoformat(), end_at=min(right, end).isoformat())
     return {
         "date": _date(a) or _date(b),
         "start": max(_start(a), _start(b)),
@@ -643,6 +719,10 @@ def _intersection(a, b):
 
 
 def _overlap(a, b):
+    if "start_at" in a and "start_at" in b:
+        left, right = _timestamps(a)
+        start, end = _timestamps(b)
+        return left < end and start < right
     return _date(a) == _date(b) and _start(a) < _end(b) and _start(b) < _end(a)
 
 
@@ -687,6 +767,9 @@ def _number(value):
 
 
 def _duration(item):
+    if "start_at" in item:
+        start, end = _timestamps(item)
+        return max(0.0, (end - start).total_seconds() / 3600)
     return max(0.0, _end(item) - _start(item))
 
 

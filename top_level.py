@@ -1,36 +1,201 @@
-"""Public integration contract v0.1. Stubs do not mutate any state.
+"""Local demo entry points shared by the dashboard and integration tests."""
 
-The existing CLI remains in app.py until the integration stage.
-"""
+from copy import deepcopy
+from datetime import datetime
+from threading import RLock
 
-
-def _pending():
-    return {
-        'ok': False, 'code': 'NOT_IMPLEMENTED',
-        'message': '接口契约已建立，业务接入尚未实现；请使用现有 app.py CLI。',
-        'questions': [], 'version': None,
-        'data': dict(events=[], invitations=[], approvals=[], schedule=[],
-                     gaps=[], metrics={}, change_orders=[], logs=[]),
-    }
+from engine import api as engine
+from engine.database import load_demo_state
+from workflow.api import transition
+from workflow.contracts import INVALID_INPUT, OK, VERSION_CONFLICT, result
 
 
-def submit_leave_event(request_id, payload, expected_version=None):
-    return _pending()
+DEMO_SCENARIOS = {
+    "normal": "正常补班",
+    "refusal": "拒绝后顺延",
+    "overtime": "主动顶班超限",
+    "transfer": "无人可用与借调",
+}
 
 
-def handle_candidate_reply(request_id, invitation_id, employee_id, answer,
-                           reason='', expected_version=None):
-    return _pending()
+def _scope_rows(rows, scope):
+    start, end = (datetime.fromisoformat(scope[key]) for key in ("start_at", "end_at"))
+    return [row for row in rows if row["store_id"] == scope["store_id"]
+            and datetime.fromisoformat(row["start_at"]) < end
+            and start < datetime.fromisoformat(row["end_at"])]
 
 
-def approve_or_assign_transfer(request_id, event_id, action, payload=None,
-                               expected_version=None):
-    return _pending()
+def _seed(scenario):
+    state = load_demo_state()
+    state["leaves"] = []
+    state["scenario"] = scenario
+    state["snapshots"]["after_leave"] = deepcopy(state["snapshots"]["original"])
+    if scenario == "transfer":
+        scope = state["snapshots"]["scope"]
+        assigned = {row["employee_id"] for row in _scope_rows(state["shifts"], scope)}
+        boundary = datetime.fromisoformat(scope["end_at"])
+        for employee in state["employees"]:
+            if (employee["store_id"] == scope["store_id"] and employee["id"] not in assigned
+                    and "senior_barista" in employee["certifications"]):
+                employee["availability"] = [
+                    dict(window, start_at=max(datetime.fromisoformat(window["start_at"]), boundary).isoformat())
+                    for window in employee["availability"]
+                    if datetime.fromisoformat(window["end_at"]) > boundary
+                ]
+    return state
 
 
-def reset_demo_scenario(request_id, scenario_id='normal', expected_version=None):
-    return _pending()
+def _event_view(event, employees, leaves):
+    row = dict(event, **event["gap"])
+    row["reason"] = leaves.get(event.get("source_leave_id"), {}).get("reason", "")
+    order = []
+    for invitation in event.get("replies", []):
+        eid = invitation["employee_id"]
+        if invitation["answer"] == "no":
+            order.append(dict(employee_id=eid, hourly_rate=employees[eid]["hourly_rate"],
+                              cost=round(employees[eid]["hourly_rate"] * _hours(row)),
+                              reasons=[invitation["reason"] or "已拒绝"]))
+    for candidate in event.get("ranking", []):
+        eid = candidate["employee_id"]
+        order.append(dict(employee_id=eid, hourly_rate=employees[eid]["hourly_rate"],
+                          cost=candidate["cost"], reasons=[]))
+    row["invitation_order"] = [dict(candidate, rank=index) for index, candidate in enumerate(order, 1)]
+    row["exclusions"] = [
+        dict(employee=item["employee_id"],
+             reasons=item.get("reasons") or [reason["message"] for reason in item.get("violations", [])])
+        for item in event.get("excluded", [])
+        if not any(reason["code"] == "OTHER_STORE" for reason in item.get("violations", []))
+    ]
+    return row
 
 
-def get_dashboard_state():
-    return _pending()
+def _hours(row):
+    start, end = (datetime.fromisoformat(row[key]) for key in ("start_at", "end_at"))
+    return (end - start).total_seconds() / 3600
+
+
+def _projection(state, history):
+    scope = state["snapshots"]["scope"]
+    employees = {row["id"]: row for row in state["employees"]}
+    leaves = {row["id"]: row for row in state["leaves"]}
+    schedule = [row for row in state["shifts"] if row["store_id"] == scope["store_id"]]
+    events = [_event_view(row, employees, leaves) for row in state["events"]]
+    for event in events:
+        if event["status"] == "pending_transfer":
+            ranked = engine.find_candidates(state, dict(event["gap"], allow_cross_store=True))
+            event["transfer_candidates"] = [row["employee_id"] for row in ranked["candidates"]
+                                            if row["requires_transfer"]]
+    return dict(
+        demo_date=scope["start_at"][:10], scenario=state["scenario"],
+        manager_store_id=scope["store_id"], payroll_scope=scope,
+        employees=state["employees"], stores=state["stores"], schedule=schedule,
+        gaps=[row for row in engine.detect_gaps(state) if row["store_id"] == scope["store_id"]],
+        events=events, invitations=state["invitations"], approvals=state["approvals"],
+        metrics=state.get("metrics") or engine.calculate_metrics(state),
+        change_orders=state.get("change_orders", []), logs=state["logs"], history=history,
+    )
+
+
+class LocalDemoClient:
+    """In-process business state for one demo session."""
+
+    def __init__(self):
+        self._lock = RLock()
+        self._state = _seed("normal")
+        self._history = []
+        self._requests = {}
+        self._action_results = {}
+
+    def get_dashboard_state(self):
+        with self._lock:
+            return result(True, OK, "已加载本地排班。", self._state["version"],
+                          _projection(self._state, self._history))
+
+    def _run(self, command):
+        with self._lock:
+            return self._apply(command)
+
+    def _apply(self, command):
+        previous = self._state
+        payload = command.get("payload")
+        if command["type"] == "submit_leave_event":
+            payload = {"message": payload} if isinstance(payload, str) else payload
+            if isinstance(payload, dict):
+                context = dict(payload.get("context") or {})
+                context["disable_model"] = True
+                context["today"] = previous["as_of"][:10]
+                command = dict(command, payload=dict(payload, context=context))
+        request_id = command.get("request_id")
+        state, response = transition(previous, command, engine)
+        cached = self._action_results.get(request_id)
+        if cached and cached[0] == command:
+            return deepcopy(cached[1])
+        changed = state["version"] != previous["version"]
+        if changed:
+            view = _projection(state, [])
+            event_ids = response.get("event_ids", []) or [response.get("event_id")]
+            for log in state["logs"][len(previous["logs"]):]:
+                log["event_id"] = event_ids[0] if event_ids else None
+            new_orders = state.get("change_orders", [])[len(previous.get("change_orders", [])):]
+            for order in new_orders:
+                event = next(row for row in view["events"] if row["id"] == order["event_id"])
+                order.update(
+                    original_schedule=_scope_rows(state["snapshots"]["original"], view["payroll_scope"]),
+                    final_schedule=_scope_rows(view["schedule"], view["payroll_scope"]),
+                    metrics=view["metrics"], rule_version=state["rules"]["version"], ranking=[],
+                    ranking_cents=[dict(employee=row["employee_id"], cost=row["cost"],
+                                        weekly_hours=row["weekly_hours"]) for row in event.get("ranking", [])],
+                    exclusions=event["exclusions"],
+                    logs=[row for row in state["logs"] if row.get("event_id") == order["event_id"]],
+                )
+            self._history.append(dict(version=state["version"], event_ids=event_ids,
+                                      description=response["message"], schedule=view["schedule"], gaps=view["gaps"]))
+            self._state = state
+        response["data"] = deepcopy(_projection(self._state, self._history))
+        if changed and request_id:
+            self._action_results[request_id] = deepcopy((command, response))
+        return response
+
+    def submit_leave_event(self, request_id, payload, expected_version=None):
+        return self._run(dict(type="submit_leave_event", request_id=request_id, payload=payload,
+                              expected_version=expected_version))
+
+    def handle_candidate_reply(self, request_id, invitation_id, employee_id, answer,
+                               reason="", expected_version=None):
+        return self._run(dict(type="handle_candidate_reply", request_id=request_id, invitation_id=invitation_id,
+                              employee_id=employee_id, answer=answer, reason=reason,
+                              expected_version=expected_version))
+
+    def approve_or_assign_transfer(self, request_id, event_id, action, payload=None, expected_version=None):
+        return self._run(dict(type="approve_or_assign_transfer", request_id=request_id, event_id=event_id,
+                              action=action, payload=payload or {}, expected_version=expected_version))
+
+    def reset_demo_scenario(self, request_id, scenario_id="normal", expected_version=None):
+        with self._lock:
+            version = self._state["version"]
+            fingerprint = (scenario_id, expected_version)
+            if request_id and request_id in self._requests:
+                old, response = self._requests[request_id]
+                if old == fingerprint:
+                    return deepcopy(response)
+                return result(False, "IDEMPOTENCY_CONFLICT", "此请求编号已用于其他操作。", version)
+            if scenario_id not in DEMO_SCENARIOS:
+                return result(False, INVALID_INPUT, "未知演示场景。", version)
+            if expected_version is not None and version != expected_version:
+                return result(False, VERSION_CONFLICT, "排班已更新，请重试。", version)
+            self._state = _seed(scenario_id)
+            self._state["version"] = version + 1
+            self._history = []
+            self._action_results.clear()
+            response = self.get_dashboard_state()
+            if request_id:
+                self._requests[request_id] = (fingerprint, deepcopy(response))
+            return response
+
+
+_client = LocalDemoClient()
+get_dashboard_state = _client.get_dashboard_state
+submit_leave_event = _client.submit_leave_event
+handle_candidate_reply = _client.handle_candidate_reply
+approve_or_assign_transfer = _client.approve_or_assign_transfer
+reset_demo_scenario = _client.reset_demo_scenario

@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import top_level
-from ui.mock_client import DATE, SCENARIOS, MockClient, iso
+from ui.mock_client import DATE, SCENARIOS, MockClient
 
 ROLES = {
     "senior": "持证咖啡师",
@@ -36,17 +36,27 @@ STYLE_PATH = Path(__file__).with_name("styles.css")
 
 
 def get_client():
-    if os.getenv("SHIXUN_UI_BACKEND") == "top_level":
-        return top_level
-    if "mock_client" not in st.session_state:
-        st.session_state.mock_client = MockClient()
-    return st.session_state.mock_client
+    if os.getenv("SHIXUN_UI_BACKEND") == "mock":
+        if "mock_client" not in st.session_state:
+            st.session_state.mock_client = MockClient()
+        return st.session_state.mock_client
+    if "local_client" not in st.session_state:
+        st.session_state.local_client = top_level.LocalDemoClient()
+    return st.session_state.local_client
+
+
+def record_action(method, version, *args, **kwargs):
+    st.session_state.feedback = method(uuid4().hex, *args, expected_version=version, **kwargs)
 
 
 def run_action(method, version, *args, **kwargs):
-    result = method(uuid4().hex, *args, expected_version=version, **kwargs)
-    st.session_state.feedback = result
+    record_action(method, version, *args, **kwargs)
     st.rerun()
+
+
+def record_reply(client, version, invitation_id, employee_id, answer, reason_key):
+    reason = st.session_state.get(reason_key, "") if answer == "no" else ""
+    record_action(client.handle_candidate_reply, version, invitation_id, employee_id, answer, reason=reason)
 
 
 def time_of(value):
@@ -218,9 +228,12 @@ def order_content(order, names):
             (names.get(row["employee_id"], row["employee_id"]), ROLES.get(row["role"], row["role"]), period(row))
             for row in order.get(field, [])
         ]))
+    in_cents = "ranking_cents" in order
+    ranked = order.get("ranking_cents") if in_cents else order.get("ranking", [])
     ranking = table(("顺位", "候选人", "补班成本", "补班前工时"), [
-        (index, names.get(row["employee"], row["employee"]), money(100 * row["cost"]), row["weekly_hours"])
-        for index, row in enumerate(order.get("ranking", []), 1)
+        (index, names.get(row["employee"], row["employee"]),
+         money(row["cost"] if in_cents else 100 * row["cost"]), row["weekly_hours"])
+        for index, row in enumerate(ranked, 1)
     ])
     exclusions = table(("员工", "排除依据"), [
         (names.get(row["employee"], row["employee"]), "，".join(row["reasons"]))
@@ -248,28 +261,35 @@ def show_leave_form(client, version, data, names):
                                {"message": message, "context": {"simulate_unavailable": unavailable}})
             return
 
-        local = [e["id"] for e in data.get("employees", []) if e.get("store_id") == "S01"]
+        local = [e["id"] for e in data.get("employees", [])
+                 if e.get("store_id") == data.get("manager_store_id")]
         if not local:
             st.info("加载本店员工后即可登记。")
             return
         with st.form("manual_leave"):
             employee = st.selectbox("请假员工", local, format_func=lambda key: names[key])
             start_col, end_col = st.columns(2)
+            step = 60 if isinstance(client, MockClient) else 30
+            scope = data.get("payroll_scope", {})
+            defaults = [datetime.fromisoformat(scope[key]) for key in ("start_at", "end_at")]
+
+            def clock(minute):
+                return f"{minute // 60:02d}:{minute % 60:02d}"
+
+            start_index, end_index = [(item.hour * 60 + item.minute) // step for item in defaults]
             with start_col:
-                start = st.selectbox("开始时间", range(24), index=7, format_func=lambda hour: f"{hour:02d}:00")
+                start = st.selectbox("开始时间", range(0, 1440, step), index=start_index, format_func=clock)
             with end_col:
-                end = st.selectbox("结束时间", range(1, 25), index=10, format_func=lambda hour: f"{hour:02d}:00")
+                end = st.selectbox("结束时间", range(step, 1441, step), index=end_index - 1, format_func=clock)
             reason = st.text_input("请假原因（选填）")
             if st.form_submit_button("提交请假", type="primary", width="stretch"):
                 if end <= start:
                     st.error("结束时间要晚于开始时间，请调整后再提交。")
                     return
                 date = data.get("demo_date", DATE)
-                start_at = iso(start).replace(DATE, date, 1)
-                end_at = iso(end).replace(DATE, date, 1)
-                if end == 24:
-                    tomorrow = calendar_date.fromisoformat(date) + timedelta(days=1)
-                    end_at = f"{tomorrow}T00:00:00+08:00"
+                midnight = datetime.fromisoformat(f"{date}T00:00:00+08:00")
+                start_at = (midnight + timedelta(minutes=start)).isoformat()
+                end_at = (midnight + timedelta(minutes=end)).isoformat()
                 run_action(client.submit_leave_event, version,
                            dict(employee_id=employee, start_at=start_at, end_at=end_at, reason=reason))
 
@@ -301,16 +321,17 @@ def show_events(client, version, data, names, active):
             else:
                 st.write(f"等候 {candidate} 回复")
             st.caption(f"以下操作用于模拟{candidate}的回复。")
+            reason_key = "reply_reason_" + invitation["id"]
             with st.form("reply_" + invitation["id"]):
-                reason = st.text_input("拒绝原因（选填）")
+                st.text_input("拒绝原因（选填）", key=reason_key)
                 yes, no = st.columns(2)
                 with yes:
-                    accepted = st.form_submit_button("同意补班", type="primary", width="stretch")
+                    st.form_submit_button("同意补班", type="primary", width="stretch",
+                                          on_click=record_reply,
+                                          args=(client, version, invitation["id"], employee_id, "yes", reason_key))
                 with no:
-                    rejected = st.form_submit_button("拒绝补班", width="stretch")
-                if accepted or rejected:
-                    run_action(client.handle_candidate_reply, version, invitation["id"], employee_id,
-                               "yes" if accepted else "no", reason="" if accepted else reason)
+                    st.form_submit_button("拒绝补班", width="stretch", on_click=record_reply,
+                                          args=(client, version, invitation["id"], employee_id, "no", reason_key))
         if status == "pending_approval":
             st.write("本店暂无人能补这班。是否向其他门店借人？")
             yes, no = st.columns(2)
@@ -320,13 +341,15 @@ def show_events(client, version, data, names, active):
                 run_action(client.approve_or_assign_transfer, version, event_id, "reject")
         if status == "pending_transfer":
             st.write("已批准借调。请选择一位员工并确认入班。")
-            transfer_ids = [e["id"] for e in data.get("employees", []) if e.get("store_id") != "S01"]
+            transfer_ids = event.get("transfer_candidates", [
+                e["id"] for e in data.get("employees", []) if e.get("store_id") != data.get("manager_store_id")
+            ])
             with st.form("assign_" + event_id):
                 employee_id = st.selectbox("借调员工", transfer_ids, format_func=lambda key: names[key])
                 if st.form_submit_button("校验并确认入班", type="primary", width="stretch",
                                          disabled=not transfer_ids):
                     run_action(client.approve_or_assign_transfer, version, event_id, "assign_transfer",
-                               payload={"employee_id": employee_id})
+                               payload={"employee_id": employee_id, "confirmed": True})
         if status == "unresolved":
             st.caption("这班仍缺人。")
         with st.expander("谁能补班，谁来不了"):
@@ -343,9 +366,11 @@ def show_events(client, version, data, names, active):
                 st.html(table(("顺位", "员工", "补班费用", "当前情况"), rows, "payroll-table"))
             else:
                 for row in event.get("ranking", []):
-                    st.write(f"{names.get(row['employee'], row['employee'])} · {money(100 * row['cost'])}")
-                for row in event.get("exclusions", []):
-                    st.caption(f"{names.get(row['employee'], row['employee'])} · {'，'.join(row['reasons'])}")
+                    eid = row.get("employee_id") or row["employee"]
+                    cost = row["cost"] if "employee_id" in row else 100 * row["cost"]
+                    st.write(f"{names.get(eid, eid)} · {money(cost)}")
+            for row in event.get("exclusions", []):
+                st.caption(f"{names.get(row['employee'], row['employee'])} · {'，'.join(row['reasons'])}")
 
 
 def show_reports(data, names):
@@ -500,15 +525,16 @@ def show_engine_preview():
                 st.write("本店员工均符合这个班次的要求。")
 
     schedule = state["snapshots"]["after_leave"]
+    displayed_gaps = day_gaps
     if preview:
         remaining, metrics = summarize(preview)
-        day_gaps = [row for row in remaining if row["store_id"] == store and row["start_at"].startswith(date)]
+        displayed_gaps = [row for row in remaining if row["store_id"] == store and row["start_at"].startswith(date)]
         schedule = schedule + [preview["shifts"][-1]]
         st.success(f"{names[preview['shifts'][-1]['employee_id']]}可以补这个班 · 试排预览")
-    coverage = "仍有班次缺人" if day_gaps else "当日岗位已覆盖"
+    coverage = "仍有班次缺人" if displayed_gaps else "当日岗位已覆盖"
     st.subheader("试排后的班表" if preview else "当前班表")
     st.caption(coverage)
-    timeline([row for row in schedule if row["store_id"] == store], day_gaps, names, date)
+    timeline([row for row in schedule if row["store_id"] == store], displayed_gaps, names, date)
     if store == home and date == scope_day:
         show_payroll(metrics, state["employees"], hours_scope, stores[home], engine=True, preview=bool(preview))
 
@@ -527,8 +553,7 @@ def show_manager_entry():
 def main():
     st.set_page_config(page_title="门店排班", layout="wide", initial_sidebar_state="auto")
     st.html(f"<style>{STYLE_PATH.read_text(encoding='utf-8')}</style>")
-    demo_mode = os.getenv("SHIXUN_UI_BACKEND") != "top_level"
-    if demo_mode and not st.session_state.get("manager_demo"):
+    if not st.session_state.get("manager_demo"):
         show_manager_entry()
         return
     client = get_client()
@@ -547,13 +572,12 @@ def main():
     store_id = data.get("manager_store_id")
     store_name = next((row["name"] for row in data.get("stores", []) if row["id"] == store_id), "")
     with st.sidebar:
-        if demo_mode:
-            st.caption(f"{store_name} · 店长" if store_name else "本店店长")
-            if st.button("退出登录", width="stretch"):
-                for key in ("manager_demo", "mock_client", "feedback"):
-                    st.session_state.pop(key, None)
-                st.rerun()
-            st.divider()
+        st.caption(f"{store_name} · 店长" if store_name else "本店店长")
+        if st.button("退出登录", width="stretch"):
+            for key in ("manager_demo", "mock_client", "local_client", "feedback"):
+                st.session_state.pop(key, None)
+            st.rerun()
+        st.divider()
         st.header("演示控制")
         selected = st.selectbox("演示场景", SCENARIOS, format_func=SCENARIOS.get)
         if st.button("加载选中场景", width="stretch"):
@@ -567,7 +591,8 @@ def main():
     day = calendar_date.fromisoformat(date)
     weekday = "一二三四五六日"[day.weekday()]
     date_label = f"{day.year}年{day.month}月{day.day}日 周{weekday}"
-    st.caption(f"{date_label} · 高峰 07:00–11:00 · 演示数据" if scenario else date_label)
+    scope = data.get("payroll_scope")
+    st.caption(f"{date_label} · 高峰 {period(scope)} · 演示数据" if scope else date_label)
     if feedback and feedback.get("message"):
         if feedback["ok"]:
             st.html(f'<div class="feedback-success" role="status">{escape(feedback["message"])}</div>')
@@ -577,7 +602,7 @@ def main():
                 st.write(question)
     active = [event for event in data.get("events", []) if event["status"] in ACTIVE_STATUSES]
     tabs = ("今日班表", "变更单", "事件回放")
-    has_engine = demo_mode and all((ROOT / "engine" / path).is_file()
+    has_engine = all((ROOT / "engine" / path).is_file()
                                    for path in ("api.py", "database.py", "data/demo.sqlite3"))
     panels = st.tabs(tabs + ("试排补班",) if has_engine else tabs)
     schedule_tab, report_tab, history_tab = panels[:3]

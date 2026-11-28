@@ -6,13 +6,26 @@
 - `workflow/`：成员 B，大模型解析、协商、审批与借调。
 - `ui/`：成员 C，Streamlit、场景、导出、回放及扩展测试。
 - `shared/CONTRACT.md`：统一数据与接口契约，由团队指定集成人维护。
-- `top_level.py`：公共接口骨架，当前明确返回 NOT_IMPLEMENTED，后续统一接入业务；现有 CLI 仍可直接运行。
+- `top_level.py`：本地演示接口，连接 SQLite 场景、工作流和引擎。
 
 各成员只修改自己的目录，使用 `feature/engine`、`feature/workflow`、`feature/ui` 等独立分支提交 PR。公共文件改动先协商，由集成人统一合并。每人在自己的 clone 中开发，避免共用同一工作目录切换分支。文件夹是协作边界，不是权限隔离；当前未配置 GitHub 分支保护或目录级访问限制。
 
 各目录 README 包含任务及接口职责；详细约定见 [shared/CONTRACT.md](shared/CONTRACT.md)。
 
 Python 3.7+，仅使用标准库，无需安装依赖。当前为单进程、串行操作的 CLI 基础原型，尚未接入大模型或真实消息渠道。
+
+## 本地看板联调
+
+使用 Python 3.12，在仓库根目录安装界面依赖并启动：
+
+```powershell
+python -m pip install -r ui/requirements.txt
+python -m streamlit run ui/streamlit_app.py
+```
+
+点击「以演示店长登录」，提交默认的 07:30–11:30 请假，可模拟员工回复并查看变更单。选择「无人可用与借调」并重新提交请假，可验证审批、跨店校验及确认入班。
+
+看板默认从 SQLite 加载初始排班，在每个浏览器会话中维护演示状态，外部模型调用关闭。演示状态在退出、重置或进程重启时清除。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
 
 ## 快速开始
 
