@@ -1,17 +1,20 @@
 """Public entry points for the scheduling engine."""
 
 import math
+from collections import defaultdict
 from datetime import timedelta
 
+from .costs import calculate_metrics, payroll
+from .coverage import active_leaves, detect_gaps as _detect_gaps, effective_shifts
 from .hours import (
     active_shifts, as_hours, calculate_weekly_hours, employee_week_durations,
     interval, merge_intervals, rule_timezone, week_durations,
 )
 
-__all__ = ['calculate_weekly_hours', 'validate_assignment']
+__all__ = ['calculate_weekly_hours', 'validate_assignment', 'detect_gaps', 'find_candidates',
+           'calculate_metrics', 'solve_gaps']
 
 EMPLOYMENT_TYPES = frozenset({'full_time', 'part_time', 'intern'})
-INACTIVE_LEAVE_STATUSES = frozenset({'withdrawn', 'cancelled', 'rejected'})
 
 
 def _violation(code, message, **evidence):
@@ -86,9 +89,8 @@ def validate_assignment(state, assignment):
             violations.append(_violation('OUTSIDE_AVAILABILITY', '可用时间未覆盖整段补班',
                                          start_at=assignment['start_at'], end_at=assignment['end_at']))
 
-        for row in state['leaves']:
-            if (row['employee_id'] == employee_id and row.get('status') not in INACTIVE_LEAVE_STATUSES
-                    and _overlaps(proposed, interval(row))):
+        for row in active_leaves(state):
+            if row['employee_id'] == employee_id and _overlaps(proposed, interval(row)):
                 violations.append(_violation('LEAVE_CONFLICT', '与请假时段重叠', leave_id=row.get('id')))
 
         for row in active_shifts(state, employee_id):
@@ -104,3 +106,82 @@ def validate_assignment(state, assignment):
         return _result(violations)
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         return _result([_violation('INVALID_INPUT', '排班输入或规则无效', detail=str(error))])
+
+
+def detect_gaps(state):
+    """Return uncovered demand by store, role and interval."""
+    return _detect_gaps(state, _qualification)
+
+
+def _effective_state(state):
+    return dict(state, shifts=effective_shifts(state['shifts'], active_leaves(state)))
+
+
+def _candidate_pool(state, gap):
+    start, end = interval(gap)
+    target = {key: gap[key] for key in ('store_id', 'role', 'start_at', 'end_at')}
+    zone = rule_timezone(state['rules'])
+    weeks = week_durations([(start, end)], zone)
+    ranked, excluded = [], []
+    for employee in state['employees']:
+        eid = employee['id']
+        external = employee['store_id'] != gap['store_id']
+        if external and gap.get('allow_cross_store') is not True:
+            excluded.append(dict(employee_id=eid, violations=[_violation(
+                'OTHER_STORE', '外店员工需走借调流程', store_id=employee['store_id'])]))
+            continue
+        assignment = dict(target, employee_id=eid)
+        checked = validate_assignment(state, assignment)
+        if not checked['valid']:
+            excluded.append(dict(employee_id=eid, violations=checked['violations']))
+            continue
+        _, durations = employee_week_durations(state, eid, zone)
+        weekly = {week: as_hours(durations.get(week, timedelta())) for week in weeks}
+        cost = payroll(employee['hourly_rate'], end - start)
+        ranked.append(dict(employee_id=eid, assignment=assignment, cost=cost,
+                           weekly_hours=sum(weekly.values()), weekly_hours_by_week=weekly,
+                           requires_transfer=external))
+    ranked.sort(key=lambda row: (row['cost'], row['weekly_hours'], row['employee_id']))
+    return dict(candidates=ranked, excluded=excluded,
+                ranking_order=['cost', 'weekly_hours', 'employee_id'])
+
+
+def find_candidates(state, gap):
+    """Rank eligible employees for the whole gap and explain exclusions."""
+    return _candidate_pool(_effective_state(state), gap)
+
+
+def solve_gaps(state, gaps):
+    """Greedily propose same-store assignments; remaining gaps may still be solvable."""
+    working = _effective_state(state)
+    ordered = sorted(gaps, key=lambda gap: (interval(gap)[0], gap['store_id'], gap['role']))
+    previous_end = {}
+    for gap in ordered:
+        start, end = interval(gap)
+        key = gap['store_id'], gap['role']
+        if type(gap['missing']) is not int or gap['missing'] < 1:
+            raise ValueError('缺岗人数必须是正整数')
+        if key in previous_end and start < previous_end[key]:
+            raise ValueError('同一门店和岗位的缺口时段不能重叠')
+        previous_end[key] = end
+
+    proposals, unresolved = [], []
+    shift_ids = {row['id'] for row in working['shifts']}
+    proposal_number = 0
+    for gap in ordered:
+        target = dict(gap, allow_cross_store=False)
+        filled = 0
+        for candidate in _candidate_pool(working, target)['candidates'][:gap['missing']]:
+            assignment = candidate['assignment']
+            while True:
+                proposal_number += 1
+                shift_id = 'proposal-%d' % proposal_number
+                if shift_id not in shift_ids:
+                    break
+            shift_ids.add(shift_id)
+            working['shifts'].append(dict(assignment, id=shift_id, status='confirmed'))
+            proposals.append(assignment)
+            filled += 1
+        if filled < gap['missing']:
+            unresolved.append(dict(gap, missing=gap['missing'] - filled))
+    return dict(assignments=proposals, unresolved_gaps=unresolved, strategy='greedy')

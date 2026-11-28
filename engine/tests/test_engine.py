@@ -3,23 +3,34 @@ import json
 import unittest
 
 from engine.api import calculate_weekly_hours, validate_assignment
-from engine.fixtures import demo_assignment, make_demo_state
+from engine.fixtures import demo_assignment, make_regression_state
 
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
-        self.state = make_demo_state()
+        self.state = make_regression_state()
 
     def test_mock_is_serializable_and_has_independent_people_and_qualifications(self):
         self.assertEqual(json.loads(json.dumps(self.state)), self.state)
         employees = self.state['employees']
+        self.assertEqual(len(employees), 400)
+        self.assertEqual({row['id'] for row in employees}, {'E%d' % i for i in range(1, 401)})
         self.assertEqual({row['employment_type'] for row in employees}, {'full_time', 'part_time', 'intern'})
-        self.assertIn('coffee', employees[-1]['skills'])
-        self.assertEqual(employees[-1]['certifications'], [])
+        intern = next(row for row in employees if row['id'] == 'E6')
+        self.assertIn('coffee', intern['skills'])
+        self.assertEqual(intern['certifications'], [])
+
+    def test_generated_employees_work_with_engine(self):
+        self.assertEqual(calculate_weekly_hours(self.state, 'E400'), {})
+        employee = next(row for row in self.state['employees'] if row['id'] == 'E397')
+        assignment = dict(demo_assignment('E397'), store_id=employee['store_id'], role='part_time')
+        self.assertEqual(validate_assignment(self.state, assignment), dict(valid=True, violations=[]))
+        violation, = validate_assignment(self.state, dict(assignment, employee_id='E400'))['violations']
+        self.assertEqual(violation['code'], 'ROLE_MISMATCH')
 
     def test_cross_week_in_rule_timezone(self):
         # Same instants as the fixture, expressed in UTC.
-        shift = self.state['shifts'][-1]
+        shift = next(row for row in self.state['shifts'] if row['id'] == 'B4')
         shift.update(start_at='2026-11-29T14:00:00Z', end_at='2026-11-29T18:00:00Z')
         hours = calculate_weekly_hours(self.state, 'E6')
         self.assertEqual(set(hours), {'2026-11-23', '2026-11-30'})
