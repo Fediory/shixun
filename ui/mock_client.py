@@ -1,12 +1,17 @@
 """Session-local demonstration of the public top_level contract."""
 from copy import deepcopy
-from datetime import datetime
+from datetime import date as calendar_date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import app as legacy
 
 DATE = "2026-11-29"
+WEEK = tuple((calendar_date.fromisoformat(DATE) - timedelta(days=offset)).isoformat()
+             for offset in range(6, -1, -1))
 TZ = ZoneInfo("Asia/Shanghai")
+WEEKEND_PERIODS = ((7, 9), (9, 11), (11, 14), (14, 16), (16, 21))
+WEEKDAY_PERIODS = ((7, 13), (13, 19))
+DEMO_NAMES = ("林小满", "周拿铁", "陈泡泡", "赵不熬", "叶豆豆", "吴奶盖", "郑半糖", "宋小焙")
 MANAGER_STORE_ID = "S01"
 DEMO_STORES = [
     {"id": MANAGER_STORE_ID, "name": "枢纽店"},
@@ -27,14 +32,15 @@ STATUSES = {
 }
 
 
-def iso(hour):
+def iso(hour, day=DATE):
     if hour == 24:
-        return "2026-11-30T00:00:00+08:00"
-    return f"{DATE}T{hour:02d}:00:00+08:00"
+        day = (calendar_date.fromisoformat(day) + timedelta(days=1)).isoformat()
+        hour = 0
+    return f"{day}T{hour:02d}:00:00+08:00"
 
 
 def interval(item):
-    return {"start_at": iso(item["start"]), "end_at": iso(item["end"])}
+    return {"start_at": iso(item["start"], item["date"]), "end_at": iso(item["end"], item["date"])}
 
 
 class MockClient:
@@ -56,27 +62,84 @@ class MockClient:
             for employee_id in ("E2", "E3"):
                 legacy.employee(self.state, employee_id)["other_hours"] = 39
         self.state["employees"].append(
-            dict(id="T1", name="小许", role="senior", certified=True, rate=34,
+            dict(id="T1", name="许浓缩", role="senior", certified=True, rate=34,
                  other_hours=28, available=[0, 0])
         )
+
+        self.state["employees"].extend([
+            dict(id="E9", name="唐可颂", role="part_time", certified=False, rate=23,
+                 other_hours=0, available=[7, 21]),
+            dict(id="E10", name="苏布丁", role="part_time", certified=False, rate=24,
+                 other_hours=0, available=[7, 21]),
+        ])
+        employees = {row["id"]: row for row in self.state["employees"]}
+        for employee in employees.values():
+            if employee["id"] != "T1":
+                employee["available"] = [7, 21]
+        for index, name in enumerate(DEMO_NAMES, 1):
+            employees[f"E{index}"]["name"] = name
+
+        weekday_rosters = (
+            (("E2", "E5", "E7"), ("E1", "E6", "E8")),
+            (("E3", "E6", "E8"), ("E4", "E5", "E7")),
+            (("E4", "E5", "E7"), ("E2", "E6", "E8")),
+            (("E2", "E6", "E8"), ("E3", "E5", "E7")),
+            (("E3", "E7", "E8"), ("E1", "E5", "E6")),
+        )
+        weekend_roster = (
+            ("E2", "E9", "E10"),
+            ("E1", "E5", "E6"),
+            ("E3", "E9", "E10"),
+            ("E1", "E7", "E8"),
+            ("E4", "E9", "E10"),
+        )
+        rosters = weekday_rosters + (weekend_roster,) * 2
+        # Keep the weekly totals, counting the hours shown in the roster only once.
+        for shift in self.state["shifts"]:
+            employees[shift["employee"]]["other_hours"] += shift["end"] - shift["start"]
+        self.state["shifts"].clear()
+        scheduled_hours = dict.fromkeys(employees, 0)
+        for day, roster in zip(WEEK, rosters):
+            for (start, end), employee_ids in zip(self._staffed_periods(day), roster):
+                for employee_id in employee_ids:
+                    employee = employees[employee_id]
+                    scheduled_hours[employee_id] += end - start
+                    self.state["shifts"].append(dict(
+                        id=f"{day}-{start}-{employee_id}", employee=employee_id, date=day,
+                        start=start, end=end, role=employee["role"]
+                    ))
+        for employee in employees.values():
+            employee["other_hours"] = max(0, employee["other_hours"] - scheduled_hours[employee["id"]])
+        self.state["original_shifts"] = deepcopy(self.state["shifts"])
+
+    def _staffed_periods(self, day):
+        return WEEKEND_PERIODS if calendar_date.fromisoformat(day).weekday() >= 5 else WEEKDAY_PERIODS
+
+    def _on_day(self, day):
+        # The CLI's coverage and leave functions read a single operating date.
+        return dict(self.state, rules=dict(self.state["rules"], peak_date=day))
 
     def _schedule(self, shifts):
         return [
             dict(id=s["id"], employee_id=s["employee"], store_id=MANAGER_STORE_ID,
                  role=s["role"], status="scheduled", **interval(s))
-            for s in sorted(shifts, key=lambda row: (row["start"], row["id"]))
+            for s in sorted(shifts, key=lambda row: (row["date"], row["start"], row["id"]))
         ]
 
-    def _metrics(self, before, after_leave, current):
+    def _metrics(self, before, after_leave, current, day):
         def measure(shifts):
-            paid_hours = {}
+            hours = {e["id"]: e["other_hours"] for e in self.state["employees"]}
+            day_shifts = []
+            day_hours = {}
             for shift in shifts:
                 eid = shift["employee"]
-                paid_hours[eid] = paid_hours.get(eid, 0) + shift["end"] - shift["start"]
-            hours = {e["id"]: e["other_hours"] + paid_hours.get(e["id"], 0)
-                     for e in self.state["employees"]}
-            return {"cost": 100 * legacy.cost(self.state, shifts), "hours_by_employee": hours,
-                    "paid_hours_by_employee": paid_hours}
+                duration = shift["end"] - shift["start"]
+                hours[eid] += duration
+                if shift["date"] == day:
+                    day_shifts.append(shift)
+                    day_hours[eid] = day_hours.get(eid, 0) + duration
+            return {"cost": 100 * legacy.cost(self.state, day_shifts), "hours_by_employee": hours,
+                    "paid_hours_by_employee": day_hours}
 
         original, unfilled, final = map(measure, (before, after_leave, current))
         return dict(original=original, after_leave=unfilled, final=final,
@@ -90,9 +153,11 @@ class MockClient:
         if event.get("replacement"):
             final.append(dict(event["gap"], id="replacement-" + event["id"],
                               employee=event["replacement"]))
-        return dict(event_id=event["id"], original_schedule=self._schedule(prior),
-                    final_schedule=self._schedule(final),
-                    metrics=self._metrics(prior, remaining, final), rule_version="demo-1",
+        day = event["gap"]["date"]
+        return dict(event_id=event["id"],
+                    original_schedule=self._schedule([row for row in prior if row["date"] == day]),
+                    final_schedule=self._schedule([row for row in final if row["date"] == day]),
+                    metrics=self._metrics(prior, remaining, final, day), rule_version="demo-1",
                     ranking=deepcopy(event["ranking_history"]),
                     exclusions=deepcopy(event["excluded"]),
                     logs=[row for row in self.logs if row["event_id"] == event["id"]])
@@ -146,22 +211,40 @@ class MockClient:
         employees = [
             dict(id=e["id"], name=e["name"], employment_type=(
                 "part_time" if e["role"] == "part_time" else "full_time"),
-                 store_id="S02" if e["id"] == "T1" else MANAGER_STORE_ID, hourly_rate=e["rate"] * 100)
+                 store_id="S02" if e["id"] == "T1" else MANAGER_STORE_ID,
+                 hourly_rate=e["rate"] * 100,
+                 skills=["coffee"] if e["role"] == "senior" else ["service"],
+                 certifications=["senior_barista"] if e["certified"] else [])
             for e in self.state["employees"]
         ]
+        remaining = [s for s in shifts if not s["id"].startswith("replacement-")]
+        payroll_by_date = {}
+        gaps = []
+        for day in WEEK:
+            periods = self._staffed_periods(day)
+            payroll_by_date[day] = dict(
+                scope=dict(
+                    store_id=MANAGER_STORE_ID,
+                    **interval(dict(date=day, start=periods[0][0], end=periods[-1][1])),
+                    periods=[interval(dict(date=day, start=start, end=end)) for start, end in periods]
+                ),
+                metrics=self._metrics(self.state["original_shifts"], remaining, shifts, day)
+            )
+            day_state = self._on_day(day)
+            for start, end in periods:
+                day_state["rules"].update(start=start, end=end)
+                gaps.extend(legacy.coverage(day_state))
         return dict(
-            demo_date=DATE, scenario=self.scenario, employees=employees, events=events,
+            demo_date=DATE, schedule_dates=WEEK, scenario=self.scenario, employees=employees, events=events,
             manager_store_id=MANAGER_STORE_ID, stores=DEMO_STORES,
-            payroll_scope=dict(store_id=MANAGER_STORE_ID, **interval({"start": 7, "end": 11})),
+            payroll_scope=payroll_by_date[DATE]["scope"], payroll_by_date=payroll_by_date,
             schedule=self._schedule(shifts), original_schedule=self._schedule(self.state["original_shifts"]),
-            gaps=[dict(store_id=MANAGER_STORE_ID, role=g["role"], missing=g["missing"], **interval(g))
-                  for g in legacy.coverage(self.state)],
+            gaps=[dict(store_id=MANAGER_STORE_ID, role=gap["role"], missing=gap["missing"], **interval(gap))
+                  for gap in gaps],
             invitations=self.invitations, approvals=self.approvals, logs=self.logs,
             history=self.history, change_orders=self.orders,
             replay_events=events + self.unassigned_leaves,
-            metrics=self._metrics(self.state["original_shifts"],
-                                  [s for s in shifts if not s["id"].startswith("replacement-")],
-                                  shifts),
+            metrics=payroll_by_date[DATE]["metrics"],
         )
 
     def _response(self, code="OK", message="", questions=()):
@@ -254,15 +337,17 @@ class MockClient:
                     date = start_at.date().isoformat()
                     start = start_at.hour
                     end = end_at.hour if end_at.date() == start_at.date() else 24
-                    if (start_at.isoformat() != iso(start) or end_at.isoformat() != iso(end)):
-                        raise ValueError("请选择演示日期内的整点时段。")
+                    if start_at.isoformat() != iso(start, date) or end_at.isoformat() != iso(end, date):
+                        raise ValueError("请选择同一天内的整点时段。")
+                if date not in WEEK:
+                    raise ValueError(f"请选择 {WEEK[0]} 至 {WEEK[-1]} 内的日期。")
                 if employee_id == "T1":
                     raise ValueError("请选择本店员工。")
                 previous = deepcopy(self.state["shifts"])
                 old_count = len(self.state["events"])
                 # The CLI filters by availability. Keep the transfer employee out
                 # of the local candidate pool until the store approves a transfer.
-                legacy.leave(self.state, employee_id, date, start, end)
+                legacy.leave(self._on_day(date), employee_id, date, start, end)
             except (KeyError, TypeError, StopIteration, ValueError) as error:
                 return "INVALID_INPUT", str(error) or "请检查员工及请假时段。", ()
             for event in self.state["events"][old_count:]:
@@ -274,7 +359,7 @@ class MockClient:
                 event_id = f"LEAVE-{self.version + 1}"
                 self.unassigned_leaves.append(dict(
                     id=event_id, employee_id=employee_id, status="no_schedule_impact",
-                    reason=payload.get("reason", ""), **interval({"start": start, "end": end})
+                    reason=payload.get("reason", ""), **interval({"date": date, "start": start, "end": end})
                 ))
                 self._record(event_id, f"{legacy.employee(self.state, employee_id)['name']}请假，班表未受影响")
             return "OK", "已登记请假", ()
@@ -334,7 +419,7 @@ class MockClient:
                 if (payload or {}).get("employee_id") != "T1":
                     return "INVALID_INPUT", "请选择可借调的员工。", ()
                 transfer = legacy.employee(self.state, "T1")
-                qualified = dict(transfer, available=[7, 18])
+                qualified = dict(transfer, available=[7, 21])
                 violations = legacy.reasons(self.state, qualified, event["gap"])
                 if violations:
                     return "CONSTRAINT_VIOLATION", "；".join(violations), ()
@@ -342,7 +427,7 @@ class MockClient:
                                                  employee="T1"))
                 event.update(status="已完成", replacement="T1")
                 approval.update(status="assigned", action=action, source_store_id="S02", employee_id="T1")
-                message = "小许借调入班"
+                message = f"{transfer['name']}借调入班"
             else:
                 return "INVALID_INPUT", "请根据当前审批状态操作。", ()
             self._record(event_id, message)

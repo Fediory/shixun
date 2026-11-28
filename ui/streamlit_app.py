@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import top_level
-from ui.mock_client import DATE, SCENARIOS, MockClient, iso
+from ui.mock_client import DATE, SCENARIOS, TZ, MockClient, iso
 
 ROLES = {
     "senior": "持证咖啡师",
@@ -33,6 +33,9 @@ STATES = {
 }
 STAGES = (("original", "请假前"), ("after_leave", "请假后未补位"), ("final", "当前排班"))
 STYLE_PATH = Path(__file__).with_name("styles.css")
+PAGES = ("门店总览", "员工名册", "变更单", "事件回放")
+EMPLOYMENT_TYPES = {"full_time": "全职", "part_time": "兼职", "intern": "实习生"}
+SKILLS = {"coffee": "咖啡制作", "service": "门店服务"}
 
 
 def get_client():
@@ -43,9 +46,12 @@ def get_client():
     return st.session_state.mock_client
 
 
+def save_action_result(method, version, *args, **kwargs):
+    st.session_state.feedback = method(uuid4().hex, *args, expected_version=version, **kwargs)
+
+
 def run_action(method, version, *args, **kwargs):
-    result = method(uuid4().hex, *args, expected_version=version, **kwargs)
-    st.session_state.feedback = result
+    save_action_result(method, version, *args, **kwargs)
     st.rerun()
 
 
@@ -76,7 +82,7 @@ def event_anchor(event_id):
     return "leave-" + quote(str(event_id), safe="")
 
 
-def timeline(schedule, gaps, names, date, active_events=()):
+def timeline(schedule, gaps, names, date, active_events=(), *, periods=()):
     def on_day(row):
         return row["start_at"].startswith(date)
 
@@ -87,14 +93,15 @@ def timeline(schedule, gaps, names, date, active_events=()):
         st.info("当天暂无排班。")
         return
 
-    axis_start = min(7, min(datetime.fromisoformat(row["start_at"]).hour for row in rows + gaps))
+    intervals = rows + gaps + list(periods)
+    axis_start = min(datetime.fromisoformat(row["start_at"]).hour for row in intervals)
 
     def minutes(value):
         clock = datetime.fromisoformat(value)
         offset = (clock.date() - datetime.fromisoformat(date).date()).days * 24
         return (offset + clock.hour - axis_start) * 60 + clock.minute
 
-    axis_end = max(11, axis_start + (max(minutes(row["end_at"]) for row in rows + gaps) + 59) // 60)
+    axis_end = axis_start + (max(minutes(row["end_at"]) for row in intervals) + 59) // 60
     duration = (axis_end - axis_start) * 60
 
     def block(row, label, kind):
@@ -116,20 +123,34 @@ def timeline(schedule, gaps, names, date, active_events=()):
                         f'aria-label="{title} · 查看待处理事件" title="{title}">{text}</a>')
         return f'<span class="shift-block {kind}" style="{position}" title="{title}">{text}</span>'
 
+    tick_step = 2 if axis_end - axis_start >= 10 else 1
+    tick_hours = sorted({*range(axis_start, axis_end, tick_step), axis_end})
     ticks = "".join(
-        f"<span>{hour % 24:02d}:00</span>" for hour in range(axis_start, axis_end + 1)
+        f'<span style="--tick:{100 * (hour - axis_start) / (axis_end - axis_start):.4f}%">'
+        f'{hour % 24:02d}:00</span>'
+        for hour in tick_hours
     )
-    lanes = []
+    staff = {}
     for row in rows:
-        name = names.get(row["employee_id"], row["employee_id"])
-        role = ROLES.get(row["role"], row["role"])
-        kind = "replacement" if row["id"].startswith("replacement-") else (
-            "senior" if row["role"] == "senior" else "other"
-        )
-        label = period(row) + (" · 补班" if kind == "replacement" else "")
+        staff.setdefault((row["employee_id"], row["role"]), []).append(row)
+    lanes = []
+    for (employee_id, role_id), shifts in staff.items():
+        name = names.get(employee_id, employee_id)
+        role = ROLES.get(role_id, role_id)
+        blocks = []
+        times = []
+        for shift in shifts:
+            kind = "replacement" if shift["id"].startswith("replacement-") else (
+                "senior" if role_id == "senior" else "other"
+            )
+            label = period(shift) + (" · 补班" if kind == "replacement" else "")
+            blocks.append(block(shift, label, kind))
+            times.append(f"<span>{escape(label)}</span>")
         lanes.append(
-            f'<div class="timeline-row"><span class="staff-name">{escape(name)}<small>{escape(role)}</small></span>'
-            f'<div class="track">{block(row, label, kind)}</div></div>'
+            f'<div class="timeline-row timeline-staff"><span class="staff-name">{escape(name)}'
+            f'<small>{escape(role)}</small></span>'
+            f'<div class="track">{"".join(blocks)}</div>'
+            f'<div class="staff-periods">{"".join(times)}</div></div>'
         )
 
     for role in dict.fromkeys(gap["role"] for gap in gaps):
@@ -147,8 +168,9 @@ def timeline(schedule, gaps, names, date, active_events=()):
             f'<div class="timeline-row"><span class="staff-name">{escape(role_name)}<small>岗位缺口</small></span>'
             f'<div class="track">{blocks}</div></div>'
         )
+    axis_class = "timeline full-day" if axis_end - axis_start >= 10 else "timeline"
     st.html(
-        '<div class="timeline"><div class="timeline-row timeline-axis">'
+        f'<div class="{axis_class}"><div class="timeline-row timeline-axis">'
         f'<span>人员 / 岗位</span><div class="axis-ticks">{ticks}</div></div>{"".join(lanes)}</div>'
     )
 
@@ -166,7 +188,8 @@ def show_payroll(metrics, employees, scope, store_name, *, engine=False, preview
     if scope:
         day = scope["start_at"][:10]
         location = f"{store_name} · " if store_name else ""
-        st.caption(f"{location}{day} {period(scope)} · 按时薪和计划出勤时长计算")
+        windows = "、".join(period(row) for row in scope.get("periods", [scope]))
+        st.caption(f"{location}{day} · {windows} · 按时薪和计划出勤时长计算")
     with st.expander("工资怎么算"):
         st.caption("每人小计 = 时薪 × 计薪时长。请假时段从计薪时长中扣除。")
         field = "hours_by_employee" if engine else "paid_hours_by_employee"
@@ -236,42 +259,43 @@ def order_content(order, names):
     )
 
 
-def show_leave_form(client, version, data, names):
-    with st.expander("登记请假", expanded=not data.get("events")):
+def show_leave_form(client, version, data, names, day, *, expanded=False):
+    first_shift = next((row for row in data.get("schedule", []) if row["start_at"].startswith(day)), None)
+    start_hour = datetime.fromisoformat(first_shift["start_at"]).hour if first_shift else 7
+    end_hour = (datetime.fromisoformat(first_shift["end_at"]).hour or 24) if first_shift else 11
+    example_name = names.get(first_shift["employee_id"], "") if first_shift else ""
+    with st.expander("登记请假", expanded=expanded):
         mode = st.radio("登记方式", ("填请假单", "粘贴请假消息"), horizontal=True)
         if mode == "粘贴请假消息":
-            with st.form("natural_leave"):
-                message = st.text_area("请假消息", placeholder="小李明天7到11点请假")
+            with st.form(f"natural_leave_{day}"):
+                message = st.text_area("请假消息", placeholder=f"{example_name} {day} {start_hour}到{end_hour}点请假".strip())
                 unavailable = st.checkbox("模拟模型不可用") if isinstance(client, MockClient) else False
                 if st.form_submit_button("提交请假消息", type="primary", width="stretch"):
                     run_action(client.submit_leave_event, version,
                                {"message": message, "context": {"simulate_unavailable": unavailable}})
             return
 
-        local = [e["id"] for e in data.get("employees", []) if e.get("store_id") == "S01"]
+        local = [e["id"] for e in data.get("employees", []) if e.get("store_id") == data.get("manager_store_id", "S01")]
         if not local:
             st.info("加载本店员工后即可登记。")
             return
-        with st.form("manual_leave"):
-            employee = st.selectbox("请假员工", local, format_func=lambda key: names[key])
+        with st.form(f"manual_leave_{day}"):
+            default_employee = first_shift["employee_id"] if first_shift else None
+            index = local.index(default_employee) if default_employee in local else 0
+            employee = st.selectbox("请假员工", local, index=index, format_func=lambda key: names[key])
             start_col, end_col = st.columns(2)
             with start_col:
-                start = st.selectbox("开始时间", range(24), index=7, format_func=lambda hour: f"{hour:02d}:00")
+                start = st.selectbox("开始时间", range(24), index=start_hour, format_func=lambda hour: f"{hour:02d}:00")
             with end_col:
-                end = st.selectbox("结束时间", range(1, 25), index=10, format_func=lambda hour: f"{hour:02d}:00")
+                end = st.selectbox("结束时间", range(1, 25), index=end_hour - 1, format_func=lambda hour: f"{hour:02d}:00")
             reason = st.text_input("请假原因（选填）")
             if st.form_submit_button("提交请假", type="primary", width="stretch"):
                 if end <= start:
                     st.error("结束时间要晚于开始时间，请调整后再提交。")
                     return
-                date = data.get("demo_date", DATE)
-                start_at = iso(start).replace(DATE, date, 1)
-                end_at = iso(end).replace(DATE, date, 1)
-                if end == 24:
-                    tomorrow = calendar_date.fromisoformat(date) + timedelta(days=1)
-                    end_at = f"{tomorrow}T00:00:00+08:00"
                 run_action(client.submit_leave_event, version,
-                           dict(employee_id=employee, start_at=start_at, end_at=end_at, reason=reason))
+                           dict(employee_id=employee, start_at=iso(start, day),
+                                end_at=iso(end, day), reason=reason))
 
 
 def show_events(client, version, data, names, active):
@@ -320,7 +344,9 @@ def show_events(client, version, data, names, active):
                 run_action(client.approve_or_assign_transfer, version, event_id, "reject")
         if status == "pending_transfer":
             st.write("已批准借调。请选择一位员工并确认入班。")
-            transfer_ids = [e["id"] for e in data.get("employees", []) if e.get("store_id") != "S01"]
+            home = data.get("manager_store_id", "S01")
+            transfer_ids = [e["id"] for e in data.get("employees", [])
+                            if e.get("store_id") and e["store_id"] != home]
             with st.form("assign_" + event_id):
                 employee_id = st.selectbox("借调员工", transfer_ids, format_func=lambda key: names[key])
                 if st.form_submit_button("校验并确认入班", type="primary", width="stretch",
@@ -384,14 +410,14 @@ def show_order(order, names, location):
                        key=f"download_{location}_{event_id}")
 
 
-def show_replay(data, names):
+def show_replay(data, names, current_day):
     events = data.get("replay_events", data.get("events", []))
     if not events:
         st.write("登记请假后可回放处理过程。")
         return
 
-    current_day = data.get("demo_date", DATE)
-    selected_day = st.date_input("按排班日期查找", calendar_date.fromisoformat(current_day))
+    selected_day = st.date_input("按排班日期查找", calendar_date.fromisoformat(current_day),
+                                 key=f"replay_day_{current_day}")
     day = selected_day.isoformat()
     events = [event for event in events
               if event.get("start_at") and event["start_at"][:10] <= day
@@ -513,15 +539,291 @@ def show_engine_preview():
         show_payroll(metrics, state["employees"], hours_scope, stores[home], engine=True, preview=bool(preview))
 
 
+def navigate(page):
+    st.session_state.workspace_page = page
+
+
+def show_recent_records(data):
+    logs = data.get("logs", [])
+    if not logs:
+        return
+    with st.expander("最近处理记录"):
+        for row in reversed(logs[-4:]):
+            st.html(
+                f'<div class="replay-step"><time>{escape(time_of(row.get("time")))}</time>'
+                f'<span>{escape(row["message"])}</span></div>'
+            )
+        st.button("打开事件回放", on_click=navigate, args=("事件回放",))
+
+
+def show_directory(data, store_id, date):
+    employees = [row for row in data.get("employees", [])
+                 if not store_id or row.get("store_id") == store_id]
+    st.subheader("员工名册")
+    if not employees:
+        st.info("当前门店暂无员工资料。")
+        return
+
+    name_col, type_col = st.columns(2)
+    query = name_col.text_input("搜索姓名或工号").strip().casefold()
+    types = list(dict.fromkeys(row.get("employment_type", "") for row in employees))
+    selected_type = type_col.selectbox(
+        "用工类型", [None, *types],
+        format_func=lambda value: "全部类型" if value is None else EMPLOYMENT_TYPES.get(value, value or "未登记"),
+    )
+    visible = [row for row in employees
+               if (selected_type is None or row.get("employment_type", "") == selected_type)
+               and (not query or query in row["name"].casefold() or query in row["id"].casefold())]
+    st.caption(f"显示 {len(visible)} / {len(employees)} 位员工")
+    if not visible:
+        st.write("没有匹配的员工，请换个关键词或用工类型。")
+        return
+
+    shifts_by_employee = {}
+    for shift in data.get("schedule", []):
+        if shift["start_at"].startswith(date):
+            shifts_by_employee.setdefault(shift["employee_id"], []).append(shift)
+    for employee in visible:
+        employee_id = employee["id"]
+        employment = employee.get("employment_type", "")
+        employment_label = EMPLOYMENT_TYPES.get(employment, employment or "未登记")
+        with st.expander(f"{employee['name']} · {employment_label} · {employee_id}"):
+            rate = employee.get("hourly_rate")
+            if rate is not None:
+                st.write(f"时薪 {money(rate)}/小时")
+            qualifications = [SKILLS.get(skill, skill) for skill in employee.get("skills", [])]
+            if "senior_barista" in employee.get("certifications", []):
+                qualifications.append("持证咖啡师")
+            if qualifications:
+                st.write("技能与资格 · " + "、".join(qualifications))
+            shifts = shifts_by_employee.get(employee_id, [])
+            if shifts:
+                for shift in shifts:
+                    role = ROLES.get(shift["role"], shift["role"])
+                    st.caption(f"{period(shift)} · {role}")
+            else:
+                st.caption("当天暂无排班。")
+
+
 def show_manager_entry():
     with st.container(key="manager_entry"):
         st.title("门店排班")
-        st.write("查看当天班表，处理请假和补班。")
+        st.write("查看一周班表，处理请假和补班。")
         with st.container(border=True):
             st.subheader("店长登录")
             if st.button("以演示店长登录", type="primary", width="stretch"):
                 st.session_state.manager_demo = True
                 st.rerun()
+
+
+def day_label(value, *, short=False):
+    day = calendar_date.fromisoformat(value)
+    weekday = "一二三四五六日"[day.weekday()]
+    if short:
+        return f"周{weekday} · {day.month}/{day.day}"
+    return f"{day.year}年{day.month}月{day.day}日 周{weekday}"
+
+
+def open_schedule():
+    st.session_state.show_schedule = True
+
+
+def close_schedule():
+    st.session_state.show_schedule = False
+
+
+def switch_schedule_day():
+    st.session_state.schedule_day = st.session_state.roster_date
+    st.session_state.pop("feedback", None)
+
+
+def show_week_selector(days, selected_day):
+    with st.container(key="week_picker"):
+        st.radio(
+            "一周排班日期", days, index=days.index(selected_day), key="roster_date",
+            format_func=lambda value: day_label(value, short=True),
+            horizontal=True, label_visibility="collapsed", on_change=switch_schedule_day,
+        )
+
+
+def show_schedule(data, client, version, names, day, active, store_name):
+    shifts = data.get("schedule", [])
+    gaps = [gap for gap in data.get("gaps", []) if gap["start_at"].startswith(day)]
+    has_shifts = any(row["start_at"].startswith(day) for row in shifts)
+    if gaps:
+        message = "当天还有班次缺人"
+        next_step = "从班表缺口可跳到对应事项。" if active else "在班表上查看缺人的时段和岗位。"
+    else:
+        message = "当天班次已排齐" if has_shifts else "当天暂无排班"
+        next_step = ""
+    tone = "attention" if gaps else "ready"
+    detail = f"<span>{next_step}</span>" if next_step else ""
+    st.html(f'<div class="day-status {tone}"><strong>{message}</strong>{detail}</div>')
+
+    scope = data.get("payroll_scope") or {}
+    periods = scope.get("periods", ())
+    schedule, tasks = st.columns([1.65, 1], gap="large")
+    with schedule:
+        st.subheader("班次时间轴")
+        if periods:
+            st.caption(f"营业时段 · {period(scope)}")
+        timeline(shifts, gaps, names, day, active, periods=periods)
+        metrics = data.get("metrics")
+        if metrics:
+            show_payroll(metrics, data.get("employees", []), scope, store_name)
+    with tasks:
+        if active:
+            show_events(client, version, data, names, active)
+        show_leave_form(client, version, data, names, day, expanded=not active)
+        event_ids = {row["id"]: row for row in data.get("events", [])
+                     if row["start_at"].startswith(day)}
+        latest = next((order for order in reversed(data.get("change_orders", []))
+                       if order["event_id"] in event_ids), None)
+        if latest:
+            event = event_ids[latest["event_id"]]
+            label = f"{names.get(event['employee_id'], event['employee_id'])}请假"
+            with st.expander(f"查看变更单 · {label}"):
+                show_order(latest, names, "dashboard")
+
+
+def show_week_chart(data, days, store_id):
+    schedule = [row for row in data.get("schedule", [])
+                if not store_id or row.get("store_id") == store_id]
+    gaps = [row for row in data.get("gaps", [])
+            if not store_id or row.get("store_id") == store_id]
+    payroll = data.get("payroll_by_date", {})
+    intervals = schedule + gaps + [row["scope"] for row in payroll.values() if row.get("scope")]
+    if not intervals:
+        st.info("这周暂无班表。")
+        return
+
+    # Within each day, use the same hour scale so shift lengths can be compared.
+    def minute_of(value, day):
+        time = datetime.fromisoformat(value)
+        offset = (time.date() - calendar_date.fromisoformat(day)).days
+        return offset * 1440 + time.hour * 60 + time.minute
+
+    start_hour = min(minute_of(row["start_at"], row["start_at"][:10]) for row in intervals) // 60
+    end_hour = max(
+        (minute_of(row["end_at"], row["start_at"][:10]) + 59) // 60 for row in intervals
+    )
+    span = max((end_hour - start_hour) * 60, 60)
+
+    def track(rows, day, *, shortage=False):
+        bars, labels = [], []
+        for row in sorted(rows, key=lambda item: item["start_at"]):
+            start = minute_of(row["start_at"], day) - start_hour * 60
+            duration = minute_of(row["end_at"], day) - start_hour * 60 - start
+            if shortage:
+                role = ROLES.get(row["role"], row["role"])
+                label = f"{period(row)} · {role}缺 {row['missing']} 人"
+                kind = "shortage"
+            else:
+                replacement = row["id"].startswith("replacement-")
+                label = period(row) + (" · 补班" if replacement else "")
+                kind = "cover" if replacement else "assigned"
+            bars.append(
+                f'<i class="weekly-bar {kind}" style="left:{100 * start / span:.3f}%;'
+                f'width:{100 * duration / span:.3f}%" title="{escape(label)}"></i>'
+            )
+            labels.append(f"<span>{escape(label)}</span>")
+        detail = "".join(labels) if labels else "—"
+        return (f'<div class="weekly-track" aria-hidden="true">{"".join(bars)}</div>'
+                f'<div class="weekly-times">{detail}</div>')
+
+    shifts_by_day = {day: {} for day in days}
+    for row in schedule:
+        day = row["start_at"][:10]
+        if day in shifts_by_day:
+            shifts_by_day[day].setdefault(row["employee_id"], []).append(row)
+    employees = {row["id"]: row for row in data.get("employees", [])}
+    employee_ids = dict.fromkeys(eid for day in days for eid in shifts_by_day[day])
+    daily_hours = dict.fromkeys(days, 0)
+    daily_costs = dict.fromkeys(days, 0)
+    rows = []
+    employee_order = dict.fromkeys([*employees, *employee_ids])
+    for eid in employee_order:
+        if eid not in employee_ids:
+            continue
+        employee = employees.get(eid, {})
+        rate = employee.get("hourly_rate")
+        total_hours = 0
+        cells = []
+        for day in days:
+            shifts = shifts_by_day[day].get(eid, [])
+            hours = sum(
+                (minute_of(row["end_at"], day) - minute_of(row["start_at"], day)) / 60
+                for row in shifts
+            )
+            daily_hours[day] += hours
+            if hours and rate is None:
+                daily_costs[day] = None
+            elif daily_costs[day] is not None:
+                daily_costs[day] += round(hours * (rate or 0))
+            total_hours += hours
+            cells.append(f"<td>{track(shifts, day)}</td>")
+        total_cost = money(round(total_hours * rate)) if rate is not None else "—"
+        rows.append(
+            f'<tr><th scope="row">{escape(employee.get("name", eid))}</th>{"".join(cells)}'
+            f'<td class="weekly-total"><strong>{total_hours:g} 小时</strong><span>{total_cost}</span></td></tr>'
+        )
+
+    if gaps:
+        gap_cells = []
+        for day in days:
+            segments = []
+            day_gaps = sorted(
+                (row for row in gaps if row["start_at"].startswith(day)),
+                key=lambda row: (row["role"], row["start_at"])
+            )
+            for row in day_gaps:
+                if (segments and segments[-1]["role"] == row["role"]
+                        and segments[-1]["missing"] == row["missing"]
+                        and segments[-1]["end_at"] == row["start_at"]):
+                    segments[-1]["end_at"] = row["end_at"]
+                else:
+                    segments.append(dict(row))
+            gap_cells.append(f"<td>{track(segments, day, shortage=True)}</td>")
+        rows.append(f'<tr><th scope="row">岗位缺口</th>{"".join(gap_cells)}<td>—</td></tr>')
+
+    ticks = sorted({start_hour, (start_hour + end_hour) // 2, end_hour})
+    axis = "".join(
+        f'<span style="--tick:{100 * (hour - start_hour) * 60 / span:.3f}%">{hour % 24:02d}:00</span>'
+        for hour in ticks
+    )
+    columns = "".join(
+        f'<th scope="col"><strong>{day_label(day, short=True)}</strong>'
+        f'<div class="weekly-axis">{axis}</div></th>' for day in days
+    )
+    for day in days:
+        reported_cost = payroll.get(day, {}).get("metrics", {}).get("final", {}).get("cost")
+        if reported_cost is not None:
+            daily_costs[day] = reported_cost
+    totals = "".join(
+        f"<td><strong>{daily_hours[day]:g} 小时</strong><span>{money(daily_costs[day])}</span></td>"
+        for day in days
+    )
+    week_cost = sum(daily_costs.values()) if all(value is not None for value in daily_costs.values()) else None
+    st.html(
+        '<div class="weekly-scroll" tabindex="0" role="region" aria-label="一周排班时间轴">'
+        '<table class="weekly-chart" aria-label="一周班次、排班工时和计划出勤工资">'
+        '<thead><tr><th scope="col">员工</th>'
+        f'{columns}<th scope="col">本周合计</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody><tfoot><tr><th scope="row">工时 / 工资</th>{totals}'
+        f'<td class="weekly-total"><strong>{sum(daily_hours.values()):g} 小时</strong>'
+        f'<span>{money(week_cost)}</span></td></tr></tfoot></table></div>'
+    )
+
+
+def show_feedback():
+    feedback = st.session_state.get("feedback")
+    if feedback and feedback.get("message"):
+        if feedback["ok"]:
+            st.html(f'<div class="feedback-success" role="status">{escape(feedback["message"])}</div>')
+        else:
+            st.warning(feedback["message"])
+            for question in feedback["questions"]:
+                st.write(question)
 
 
 def main():
@@ -533,92 +835,93 @@ def main():
         return
     client = get_client()
     response = client.get_dashboard_state()
-    feedback = st.session_state.get("feedback")
     if not response["ok"]:
         st.title("门店排班")
         st.error(response["message"])
         return
     data = response["data"]
     version = response["version"]
-    date = data.get("demo_date") or next(
+    default_day = data.get("demo_date") or next(
         (row["start_at"][:10] for row in data.get("schedule", [])), DATE)
+    days = tuple(data.get("schedule_dates") or (default_day,))
+    today = datetime.now(TZ).date().isoformat()
+    if today in days:
+        default_day = today
+    elif default_day not in days:
+        default_day = days[0]
+    date = st.session_state.get("schedule_day", default_day)
+    if date not in days:
+        st.session_state.pop("schedule_day", None)
+        date = default_day
+    schedule_open = st.session_state.get("show_schedule", False)
+    if "payroll_by_date" in data:
+        payroll = data["payroll_by_date"].get(date, {})
+        data = dict(data, metrics=payroll.get("metrics"), payroll_scope=payroll.get("scope"))
     names = {row["id"]: row["name"] for row in data.get("employees", [])}
     scenario = data.get("scenario")
     store_id = data.get("manager_store_id")
     store_name = next((row["name"] for row in data.get("stores", []) if row["id"] == store_id), "")
-    with st.sidebar:
-        if demo_mode:
-            st.caption(f"{store_name} · 店长" if store_name else "本店店长")
-            if st.button("退出登录", width="stretch"):
-                for key in ("manager_demo", "mock_client", "feedback"):
-                    st.session_state.pop(key, None)
-                st.rerun()
-            st.divider()
-        st.header("演示控制")
-        selected = st.selectbox("演示场景", SCENARIOS, format_func=SCENARIOS.get)
-        if st.button("加载选中场景", width="stretch"):
-            run_action(client.reset_demo_scenario, version, selected)
-        if st.button("重置当前场景", width="stretch"):
-            run_action(client.reset_demo_scenario, version, scenario or "normal")
-        if scenario:
-            st.caption(f"当前场景 · {SCENARIOS.get(scenario, scenario)}")
-
-    st.title(f"{store_name}排班" if store_name else "门店排班")
-    day = calendar_date.fromisoformat(date)
-    weekday = "一二三四五六日"[day.weekday()]
-    date_label = f"{day.year}年{day.month}月{day.day}日 周{weekday}"
-    st.caption(f"{date_label} · 高峰 07:00–11:00 · 演示数据" if scenario else date_label)
-    if feedback and feedback.get("message"):
-        if feedback["ok"]:
-            st.html(f'<div class="feedback-success" role="status">{escape(feedback["message"])}</div>')
-        else:
-            st.warning(feedback["message"])
-            for question in feedback["questions"]:
-                st.write(question)
-    active = [event for event in data.get("events", []) if event["status"] in ACTIVE_STATUSES]
-    tabs = ("今日班表", "变更单", "事件回放")
     has_engine = demo_mode and all((ROOT / "engine" / path).is_file()
                                    for path in ("api.py", "database.py", "data/demo.sqlite3"))
-    panels = st.tabs(tabs + ("试排补班",) if has_engine else tabs)
-    schedule_tab, report_tab, history_tab = panels[:3]
-    with schedule_tab:
-        gaps = [gap for gap in data.get("gaps", []) if gap["start_at"].startswith(date)]
-        has_shifts = any(row["start_at"].startswith(date) for row in data.get("schedule", []))
-        if gaps:
-            message = "今天还有班次缺人"
-            next_step = "点班表上的缺口，可查看对应的待处理事项。" if active else "在班表上查看缺人的时段和岗位。"
+    pages = PAGES + (("试排补班",) if has_engine else ())
+    if not schedule_open:
+        with st.sidebar:
+            st.markdown(f"**{store_name or '门店排班'}**")
+            if demo_mode:
+                st.caption("店长工作台")
+                if st.button("退出登录", width="stretch"):
+                    for key in ("manager_demo", "mock_client", "feedback", "workspace_page",
+                                "schedule_day", "show_schedule"):
+                        st.session_state.pop(key, None)
+                    st.rerun()
+                st.divider()
+            with st.expander("演示控制"):
+                selected = st.selectbox("演示场景", SCENARIOS, format_func=SCENARIOS.get)
+                st.button("加载选中场景", width="stretch", on_click=save_action_result,
+                          args=(client.reset_demo_scenario, version, selected))
+                st.button("重置当前场景", width="stretch", on_click=save_action_result,
+                          args=(client.reset_demo_scenario, version, scenario or "normal"))
+                if scenario:
+                    st.caption(f"当前场景 · {SCENARIOS.get(scenario, scenario)}")
+
+    heading, action = st.columns([3, 1], vertical_alignment="center")
+    with heading:
+        title = f"{store_name or '门店'}一周班表" if schedule_open else f"{store_name or '门店'}排班"
+        st.title(title)
+        label = (f"{day_label(days[0])} 至 {day_label(days[-1])}"
+                 if schedule_open and len(days) > 1 else day_label(date))
+        st.caption(f"{label} · 演示数据" if scenario else label)
+    with action:
+        if schedule_open:
+            st.button("返回工作台", width="stretch", on_click=close_schedule)
         else:
-            message = "今天的班都排齐了" if has_shifts else "今天暂无排班"
-            next_step = "收到员工请假时，可以在这里登记。" if not active else "你仍可查看待处理事项。"
-        tone = "attention" if gaps else "ready"
-        st.html(
-            f'<div class="day-status {tone}"><strong>{message}</strong>'
-            f'<span>{next_step}</span></div>'
-        )
-        left, right = st.columns([1.65, 1], gap="large")
-        with left:
-            st.subheader("班次时间轴")
-            timeline(data.get("schedule", []), gaps, names, date, active)
-            metrics = data.get("metrics", {})
-            if metrics:
-                show_payroll(metrics, data.get("employees", []), data.get("payroll_scope"), store_name)
-        with right:
-            if active:
-                show_events(client, version, data, names, active)
-            show_leave_form(client, version, data, names)
-            latest = next(reversed(data.get("change_orders", [])), None)
-            if latest:
-                event = next((row for row in data.get("events", []) if row["id"] == latest["event_id"]), None)
-                label = f"{names.get(event['employee_id'], event['employee_id'])}请假" if event else latest["event_id"]
-                with st.expander(f"查看变更单 · {label}"):
-                    show_order(latest, names, "dashboard")
-    with report_tab:
+            st.button("查看班表", width="stretch", type="primary", on_click=open_schedule)
+
+    active = [event for event in data.get("events", [])
+              if event["status"] in ACTIVE_STATUSES and event["start_at"].startswith(date)]
+    if schedule_open:
+        show_week_chart(data, days, store_id)
+        return
+
+    show_feedback()
+    if st.session_state.get("workspace_page") not in pages:
+        st.session_state.workspace_page = pages[0]
+    with st.container(key="workspace_nav"):
+        page = st.radio("工作台栏目", pages, horizontal=True, key="workspace_page", label_visibility="collapsed")
+
+    if page == "门店总览":
+        if len(days) > 1:
+            show_week_selector(days, date)
+        show_schedule(data, client, version, names, date, active, store_name)
+        show_recent_records(data)
+    elif page == "员工名册":
+        show_directory(data, store_id, date)
+    elif page == "变更单":
         show_reports(data, names)
-    with history_tab:
-        show_replay(data, names)
-    if has_engine:
-        with panels[3]:
-            show_engine_preview()
+    elif page == "事件回放":
+        show_replay(data, names, date)
+    elif page == "试排补班":
+        show_engine_preview()
 
 
 if __name__ == "__main__":
