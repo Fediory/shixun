@@ -1,12 +1,6 @@
-"""Read-only scheduling preview backed by the supplied member A engine."""
+"""Read-only scheduling preview of the current workspace."""
 from copy import deepcopy
 from datetime import datetime
-
-
-def load_sample():
-    from engine.database import load_demo_state
-
-    return load_demo_state()
 
 
 def summarize(state):

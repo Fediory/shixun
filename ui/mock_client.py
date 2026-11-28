@@ -343,6 +343,11 @@ class MockClient:
                     raise ValueError(f"请选择 {WEEK[0]} 至 {WEEK[-1]} 内的日期。")
                 if employee_id == "T1":
                     raise ValueError("请选择本店员工。")
+                hours = {hour for shift in self.state["shifts"]
+                         if shift["date"] == date and shift["employee"] == employee_id
+                         for hour in range(shift["start"], shift["end"])}
+                if not 0 <= start < end <= 24 or not hours.issuperset(range(start, end)):
+                    raise ValueError("请假时间须全部落在该员工已排的班段内。")
                 previous = deepcopy(self.state["shifts"])
                 old_count = len(self.state["events"])
                 # The CLI filters by availability. Keep the transfer employee out

@@ -41,8 +41,8 @@ class StoreScenarioTests(unittest.TestCase):
         state = self.state
         gap, = detect_gaps(state)
         self.assertEqual(gap, dict(store_id='S1', role='senior', missing=1,
-                                   start_at='2026-11-28T07:30:00+08:00',
-                                   end_at='2026-11-28T11:30:00+08:00'))
+                                   start_at='2026-11-28T09:00:00+08:00',
+                                   end_at='2026-11-28T11:00:00+08:00'))
         ranking = find_candidates(state, dict(gap, allow_cross_store=True))
         reasons = {row['employee_id']: {item['code'] for item in row['violations']}
                    for row in ranking['excluded']}
@@ -56,5 +56,5 @@ class StoreScenarioTests(unittest.TestCase):
         resolved = dict(state, shifts=state['shifts'] + [dict(proposal, status='confirmed', id='accepted')])
         self.assertEqual(detect_gaps(resolved), [])
         metrics = calculate_metrics(resolved)
-        self.assertEqual(metrics['replacement_increment'], 12000)
-        self.assertEqual(metrics['change_from_original'], -4000)
+        self.assertEqual(metrics['replacement_increment'], 6000)
+        self.assertEqual(metrics['change_from_original'], -2000)

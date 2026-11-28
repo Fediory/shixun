@@ -40,12 +40,12 @@ class DemoFlowTests(unittest.TestCase):
         self.assertEqual(self.reply(second, "yes", "accept-again")["code"], "STALE_INVITATION")
         self.assertEqual(self.client.get_dashboard_state()["version"], completed["version"])
 
-    def test_new_leave_invalidates_old_invitation(self):
+    def test_leave_without_a_scheduled_shift_leaves_invitation_intact(self):
         self.leave()
         previous = self.current_invitation()
-        self.leave("E2", "second-leave")
-        self.assertEqual(self.current_invitation()["employee_id"], "E3")
-        self.assertEqual(self.reply(previous, "yes", "old-reply")["code"], "STALE_INVITATION")
+        result = self.leave("E2", "second-leave")
+        self.assertEqual(result["code"], "INVALID_INPUT")
+        self.assertEqual(self.current_invitation(), previous)
 
     def test_approval_preserves_gap_until_transfer(self):
         self.client.reset_demo_scenario("reset", "transfer", expected_version=0)

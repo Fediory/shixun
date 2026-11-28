@@ -100,7 +100,7 @@ button:focus-visible {outline: 2px solid var(--roster-green); outline-offset: 3p
 }
 
 .st-key-manager_entry {
-    max-width: 29rem;
+    max-width: 56rem;
     margin: clamp(1.5rem, 10vh, 7rem) auto 0;
 }
 .st-key-manager_entry [data-testid="stVerticalBlockBorderWrapper"] > div {

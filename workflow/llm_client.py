@@ -115,6 +115,19 @@ class OpenAICompatibleClient(object):
         except (TypeError, ValueError) as exc:
             raise LLMResponseError("LLM response is not JSON") from exc
 
+    def complete_json(self, system, data, max_tokens=2400):
+        payload = {
+            "model": self.config.model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        if "deepseek" in self.config.base_url or str(self.config.model).startswith("deepseek"):
+            payload["thinking"] = {"type": "disabled"}
+        return _extract_json(self._request(payload))
+
 
 def get_default_model_client(environ=None, opener=None):
     """Build the configured client, or return ``None`` when LLM is disabled."""

@@ -13,8 +13,8 @@ from top_level import SharedScheduleClient
 
 def leave(client, request_id, version):
     return client.submit_leave_event(request_id, dict(
-        employee_id="E1", start_at="2026-11-28T07:30:00+08:00",
-        end_at="2026-11-28T11:30:00+08:00",
+        employee_id="E1", start_at="2026-11-28T09:00:00+08:00",
+        end_at="2026-11-28T11:00:00+08:00",
     ), version)
 
 
@@ -53,7 +53,7 @@ class SharedStoreTests(TestCase):
             self.assertEqual(current["version"], 2)
             self.assertEqual(current["data"]["gaps"], [])
             self.assertEqual(len(current["data"]["change_orders"]), 1)
-            self.assertEqual(current["data"]["metrics"]["replacement_increment"], 12000)
+            self.assertEqual(current["data"]["metrics"]["replacement_increment"], 6000)
             self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
             self.assertEqual(reopened.get_revision(), 2)
 

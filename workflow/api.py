@@ -82,6 +82,10 @@ def transition(state, command, engine_api):
         code, message, extra, changed = _assign_transfer(working, command, engine_api)
     elif command_type == "refresh":
         code, message, extra, changed = _refresh(working, engine_api)
+    elif command_type == "employee_checkin":
+        code, message, extra, changed = _employee_checkin(working, command)
+    elif command_type == "agent_review":
+        code, message, extra, changed = _apply_agent_review(working, command, engine_api)
     else:
         code, message, extra, changed = INVALID_INPUT, "unsupported workflow command", {}, False
 
@@ -157,6 +161,18 @@ def _submit_leave(state, command, engine_api):
             day = datetime.fromisoformat(fields["date"]).replace(tzinfo=offset)
             leave.update(start_at=(day + timedelta(hours=fields["start"])).isoformat(),
                          end_at=(day + timedelta(hours=fields["end"])).isoformat())
+    if canonical:
+        start, end = _timestamps(leave)
+        windows = sorted(_timestamps(shift) for shift in schedule
+                         if _employee_id(shift) == employee_id
+                         and shift["status"] in ("scheduled", "confirmed", "in_progress"))
+        covered_until = start
+        for left, right in windows:
+            if left > covered_until:
+                break
+            covered_until = max(covered_until, right)
+        if covered_until < end:
+            return INVALID_INPUT, "请假时间须全部落在该员工已排的班段内。", {}, False
     state.setdefault("leaves", []).append(leave)
 
     affected = []
@@ -247,6 +263,16 @@ def _candidate_reply(state, command, engine_api):
     ):
         return STALE_INVITATION, "invitation is stale or no longer current", {"event_id": event.get("id")}, False
 
+    accepted_gap = copy.deepcopy(event["gap"])
+    if answer == "yes" and (command.get("start_at") or command.get("end_at")):
+        accepted_gap.update(start_at=command.get("start_at"), end_at=command.get("end_at"))
+        try:
+            left, right = _timestamps(event["gap"])
+            start, end = _timestamps(accepted_gap)
+            if not left <= start < end <= right:
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return INVALID_INPUT, "补班时间须在邀请时段内。", {}, False
     reason = command.get("reason", "")
     event.setdefault("replies", []).append({
         "invitation_id": invitation_id,
@@ -261,7 +287,7 @@ def _candidate_reply(state, command, engine_api):
         _log(state, "candidate rejected invitation %s" % invitation_id)
         return OK, "candidate rejection recorded and next candidate selected", {"event_id": event["id"]}, True
 
-    assignment = copy.deepcopy(event["gap"])
+    assignment = copy.deepcopy(accepted_gap)
     assignment.update({"employee_id": employee_id, "event_id": event["id"]})
     validation = engine_api.validate_assignment(copy.deepcopy(state), assignment)
     if not _valid_validation(validation):
@@ -275,7 +301,8 @@ def _candidate_reply(state, command, engine_api):
         }, True
 
     invitation.update({"status": "accepted", "reply": "yes", "reason": reason})
-    shift = _make_shift(event["gap"], employee_id, "replacement-" + event["id"], state)
+    original_gap = copy.deepcopy(event["gap"])
+    shift = _make_shift(accepted_gap, employee_id, "replacement-" + event["id"], state)
     _append_shift(state, shift)
     event.update({
         "status": "completed",
@@ -283,6 +310,20 @@ def _candidate_reply(state, command, engine_api):
         "replacement_cost": _shift_cost(state, shift),
         "completed_at": _now(),
     })
+    if accepted_gap != original_gap:
+        event["requested_gap"] = original_gap
+        event["gap"] = accepted_gap
+        boundaries = [(original_gap["start_at"], accepted_gap["start_at"]),
+                      (accepted_gap["end_at"], original_gap["end_at"])]
+        for start, end in boundaries:
+            if datetime.fromisoformat(start) >= datetime.fromisoformat(end):
+                continue
+            remaining = dict(id=_next_id(state["events"], "EV"), employee_id=event.get("employee_id"),
+                             absent=event.get("absent"), source_leave_id=event.get("source_leave_id"),
+                             gap=dict(original_gap, start_at=start, end_at=end), status="pending_solve",
+                             tried=[], replies=[], parent_event_id=event["id"])
+            state["events"].append(remaining)
+            _refresh_event(state, remaining, engine_api, reason="partial cover")
     state.setdefault("change_orders", []).append({
         "id": _next_id(state["change_orders"], "CO"),
         "event_id": event["id"],
@@ -382,6 +423,71 @@ def _assign_transfer(state, command, engine_api):
     return OK, "transfer confirmed and schedule updated", {"event_id": event_id}, True
 
 
+def _employee_checkin(state, command):
+    from .scheduling_agent import ENERGY, MOODS, WILLINGNESS, week_start
+
+    employee_id = command.get("employee_id")
+    payload = command.get("payload", {})
+    if not any(row["id"] == employee_id for row in state["employees"]):
+        return NOT_FOUND, "找不到员工。", {}, False
+    if (not isinstance(payload, dict) or payload.get("energy") not in ENERGY
+            or payload.get("mood") not in MOODS or payload.get("willingness") not in WILLINGNESS
+            or not isinstance(payload.get("note", ""), str) or len(payload.get("note", "")) > 500):
+        return INVALID_INPUT, "请核对本周状态和补班意愿。", {}, False
+    try:
+        week = week_start(payload["day"])
+    except (KeyError, ValueError, TypeError):
+        return INVALID_INPUT, "请选择状态适用日期。", {}, False
+    checkin = {key: payload.get(key, "") for key in ("energy", "mood", "willingness", "note")}
+    checkin["updated_at"] = _now()
+    state.setdefault("employee_checkins", {}).setdefault(employee_id, {})[week] = checkin
+    _log(state, "employee weekly status updated: %s" % employee_id)
+    return OK, "本周状态已更新，正在重新评估补班顺位。", {}, True
+
+
+def _apply_agent_review(state, command, engine_api):
+    from .scheduling_agent import POLICIES, rank_candidates
+
+    review = command.get("review")
+    event_id = command.get("event_id")
+    event = next((row for row in state["events"] if row["id"] == event_id), None)
+    if event_id and (event is None or event["status"] not in ("negotiating", "pending_approval")):
+        return STALE_INVITATION, "这个补班事项已更新，请重新试排。", {}, False
+    gap = event["gap"] if event else command.get("gap")
+    if (not isinstance(review, dict) or review.get("policy") not in POLICIES or not isinstance(gap, dict)
+            or not isinstance(review.get("candidates"), list)):
+        return INVALID_INPUT, "请先生成补班方案。", {}, False
+    if event is None:
+        valid_gaps = engine_api.detect_gaps(state)
+        if not any(all(row.get(key) == gap.get(key) for key in ("store_id", "role", "start_at", "end_at"))
+                   for row in valid_gaps):
+            return CONSTRAINT_VIOLATION, "该时段已无对应缺口，请刷新排班。", {}, False
+        if any(row["status"] in ("negotiating", "pending_approval", "pending_transfer")
+               and row["gap"] == gap for row in state["events"]):
+            return CONSTRAINT_VIOLATION, "该缺口已有待处理事项，请从原事项继续。", {}, False
+    checked = rank_candidates(state, gap, tried=event.get("tried", []) if event else (),
+                              policy=review["policy"], use_model=False)
+    ids = [row.get("employee_id") for row in review.get("candidates", []) if isinstance(row, dict)]
+    allowed = {row["employee_id"]: row for row in checked["candidates"]}
+    if len(ids) != len(allowed) or set(ids) != set(allowed):
+        return CONSTRAINT_VIOLATION, "候选条件已变化，请重新生成方案。", {}, False
+    normalised = dict(checked, candidates=[allowed[eid] for eid in ids],
+                      source=review.get("source", "rules"), model=review.get("model"),
+                      tool_trace=copy.deepcopy(review.get("tool_trace", [])))
+    for index, row in enumerate(normalised["candidates"], 1):
+        row["rank"] = index
+    if event is None:
+        event = dict(id=_next_id(state["events"], "EV"), employee_id=None, absent=None,
+                     gap=copy.deepcopy(gap), status="pending_solve", tried=[], replies=[])
+        state["events"].append(event)
+    history = event.setdefault("agent_history", [])
+    history.append(dict(time=normalised["generated_at"], source=normalised["source"],
+                        order=ids, previous_order=[row["employee_id"] for row in event.get("ranking", [])]))
+    _refresh_event(state, event, engine_api, reason="agent ranking updated", review=normalised)
+    _log(state, "candidate ranking updated for %s" % event["id"])
+    return OK, "候选顺位已更新，补班邀请已同步。", {"event_id": event["id"]}, True
+
+
 def _refresh(state, engine_api):
     changed = False
     for event in list(state.get("events", [])):
@@ -438,7 +544,7 @@ def _refresh_pending_events(state, engine_api, exclude=None):
                     _refresh_event(state, event, engine_api, reason="schedule changed")
 
 
-def _refresh_event(state, event, engine_api, reason="refresh"):
+def _refresh_event(state, event, engine_api, reason="refresh", review=None):
     for invitation in state.get("invitations", []):
         if invitation.get("event_id") == event.get("id") and invitation.get("status") == "pending":
             invitation.update({"status": "invalidated", "reason": reason})
@@ -468,6 +574,14 @@ def _refresh_event(state, event, engine_api, reason="refresh"):
             candidate["cost"] = _candidate_cost(state, employee_id, event["gap"])
         ranking.append(candidate)
     ranking.sort(key=lambda x: (x.get("cost", 0), x.get("weekly_hours", 0), x.get("employee_id", "")))
+    if review is not None:
+        by_id = {row["employee_id"]: row for row in ranking}
+        ranking = [dict(by_id[row["employee_id"]], **{key: row[key] for key in
+                   ("previous_rank", "rank", "profile", "reason")}) for row in review["candidates"]]
+        excluded = copy.deepcopy(review["excluded"])
+        event["agent_review"] = copy.deepcopy(review)
+    else:
+        event.pop("agent_review", None)
     event["ranking"], event["excluded"] = ranking, excluded
     if not ranking:
         event.update({

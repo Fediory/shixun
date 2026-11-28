@@ -106,7 +106,7 @@ def _projection(state, history):
     daily = _daily_payroll(state, scope["store_id"])
     return dict(
         schedule_dates=list(daily), payroll_by_date=daily,
-        demo_date=scope["start_at"][:10], scenario=state["scenario"],
+        demo_date=scope["start_at"][:10], demo_leave_scope=scope, scenario=state["scenario"],
         manager_store_id=scope["store_id"], payroll_scope=scope,
         employees=state["employees"], stores=state["stores"], schedule=schedule,
         gaps=[row for row in engine.detect_gaps(state) if row["store_id"] == scope["store_id"]],
@@ -114,6 +114,12 @@ def _projection(state, history):
         metrics=state.get("metrics") or engine.calculate_metrics(state),
         change_orders=state.get("change_orders", []), logs=state["logs"], history=history,
     )
+
+
+def _preview_state(state):
+    fields = ("employees", "stores", "shifts", "worked_time", "leaves", "rules", "snapshots",
+              "version", "as_of", "events", "invitations")
+    return deepcopy(dict({key: state[key] for key in fields}, employee_checkins=state.get("employee_checkins", {})))
 
 
 class LocalDemoClient:
@@ -130,6 +136,14 @@ class LocalDemoClient:
         with self._lock:
             return result(True, OK, "已加载本地排班。", self._state["version"],
                           _projection(self._state, self._history))
+
+    def get_preview_state(self):
+        with self._lock:
+            return _preview_state(self._state)
+
+    def get_revision(self):
+        with self._lock:
+            return self._state["version"]
 
     def _run(self, command):
         with self._lock:
@@ -184,10 +198,39 @@ class LocalDemoClient:
                               expected_version=expected_version))
 
     def handle_candidate_reply(self, request_id, invitation_id, employee_id, answer,
-                               reason="", expected_version=None):
-        return self._run(dict(type="handle_candidate_reply", request_id=request_id, invitation_id=invitation_id,
-                              employee_id=employee_id, answer=answer, reason=reason,
-                              expected_version=expected_version))
+                               reason="", expected_version=None, start_at=None, end_at=None):
+        command = dict(type="handle_candidate_reply", request_id=request_id, invitation_id=invitation_id,
+                       employee_id=employee_id, answer=answer, reason=reason, expected_version=expected_version)
+        if start_at is not None or end_at is not None:
+            command.update(start_at=start_at, end_at=end_at)
+        return self._run(command)
+
+    def update_employee_checkin(self, request_id, employee_id, payload, expected_version=None):
+        return self._run(dict(type="employee_checkin", request_id=request_id, employee_id=employee_id,
+                              payload=payload, expected_version=expected_version))
+
+    def apply_agent_review(self, request_id, review, event_id=None, gap=None, expected_version=None):
+        return self._run(dict(type="agent_review", request_id=request_id, review=review,
+                              event_id=event_id, gap=gap, expected_version=expected_version))
+
+    def refresh_agent_rankings(self, model=None):
+        from uuid import uuid4
+        from workflow.scheduling_agent import rank_candidates
+
+        state = self.get_preview_state()
+        event_ids = [row["id"] for row in state["events"]
+                     if row["status"] in ("negotiating", "pending_approval")]
+        results = []
+        for event_id in event_ids:
+            state = self.get_preview_state()
+            event = next((row for row in state["events"] if row["id"] == event_id), None)
+            if event is None or event["status"] not in ("negotiating", "pending_approval"):
+                continue
+            policy = event.get("agent_review", {}).get("policy", "balanced")
+            review = rank_candidates(state, event["gap"], tried=event.get("tried", []), policy=policy, model=model)
+            results.append(self.apply_agent_review(uuid4().hex, review, event_id,
+                                                   expected_version=state["version"]))
+        return results
 
     def approve_or_assign_transfer(self, request_id, event_id, action, payload=None, expected_version=None):
         return self._run(dict(type="approve_or_assign_transfer", request_id=request_id, event_id=event_id,
@@ -236,6 +279,10 @@ class SharedScheduleClient(LocalDemoClient):
         state = document["state"]
         return result(True, OK, "已加载团队排班。", state["version"],
                       _projection(state, document["history"]))
+
+    def get_preview_state(self):
+        self._initialize()
+        return _preview_state(self._store.read()["state"])
 
     def _run(self, command):
         if not command.get("request_id") or command.get("expected_version") is None:

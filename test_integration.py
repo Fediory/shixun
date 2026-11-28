@@ -9,7 +9,7 @@ class OfflineIntegrationTests(unittest.TestCase):
 
     def _leave(self, version):
         return self.client.submit_leave_event("leave", {
-            "message": "店长，我是小李，今晚发烧，明天早上七点半到十一点半的班来不了。"
+            "message": "店长，我是林小满，今晚发烧，明天早上九点到十一点的班来不了。"
         }, version)
 
     def _reply(self, response, answer):
@@ -17,19 +17,28 @@ class OfflineIntegrationTests(unittest.TestCase):
         return self.client.handle_candidate_reply(answer, invitation["id"], invitation["employee_id"],
                                                   answer, expected_version=response["version"])
 
-    def test_half_hour_refusal_and_confirmation(self):
+    def test_week_roster_refusal_and_confirmation(self):
         initial = self.client.get_dashboard_state()
         self.assertEqual(len(initial["data"]["employees"]), 400)
         self.assertEqual(initial["data"]["gaps"], [])
-        self.assertEqual(initial["data"]["schedule_dates"], ["2026-11-28", "2026-11-29", "2026-11-30"])
+        self.assertEqual(initial["data"]["schedule_dates"], [f"2026-11-{day}" for day in range(23, 30)])
         daily = initial["data"]["payroll_by_date"]
-        self.assertEqual(len(daily["2026-11-29"]["scope"]["periods"]), 3)
+        self.assertEqual(set(daily), set(initial["data"]["schedule_dates"]))
+        self.assertEqual(next(row["name"] for row in initial["data"]["employees"] if row["id"] == "E2"),
+                         "周拿铁")
+        for day, summary in daily.items():
+            scope = summary["scope"]
+            self.assertEqual(scope["start_at"][11:16], "07:00")
+            self.assertEqual(scope["end_at"][11:16], "21:00" if day >= "2026-11-28" else "19:00")
+            if day >= "2026-11-28":
+                periods = {(row["start_at"][11:16], row["end_at"][11:16]) for row in scope["periods"]}
+                self.assertTrue({("09:00", "11:00"), ("14:00", "16:00")} <= periods)
         self.assertGreater(daily["2026-11-28"]["metrics"]["final"]["cost"],
                            initial["data"]["metrics"]["final"]["cost"])
         first = self._leave(initial["version"])
         self.assertTrue(first["ok"], first["message"])
         gap, = first["data"]["gaps"]
-        self.assertEqual(gap["start_at"], "2026-11-28T07:30:00+08:00")
+        self.assertEqual(gap["start_at"], "2026-11-28T09:00:00+08:00")
         event, = first["data"]["events"]
         self.assertEqual(event["candidate"], "E2")
         self.assertIn("WEEKLY_HOURS_EXCEEDED", {item["code"] for row in event["excluded"]
@@ -43,12 +52,26 @@ class OfflineIntegrationTests(unittest.TestCase):
         order, = complete["data"]["change_orders"]
         metrics = complete["data"]["metrics"]
         self.assertEqual(metrics, order["metrics"])
-        self.assertEqual(metrics["replacement_increment"], 13200)
+        self.assertEqual(metrics["replacement_increment"], 6600)
         daily = complete["data"]["payroll_by_date"]
-        self.assertEqual(daily["2026-11-28"]["metrics"]["replacement_increment"], 13200)
+        self.assertEqual(daily["2026-11-28"]["metrics"]["replacement_increment"], 6600)
         self.assertEqual(daily["2026-11-29"]["metrics"]["replacement_increment"], 0)
-        self.assertEqual(metrics["change_from_original"], -2800)
+        self.assertEqual(metrics["change_from_original"], -1400)
         self.assertEqual(self._reply(second, "yes"), complete)
+
+    def test_leave_must_be_inside_an_assigned_shift(self):
+        for start, end in (("08:30", "09:30"), ("10:30", "11:30")):
+            result = self.client.submit_leave_event(start, {
+                "employee_id": "E1", "start_at": f"2026-11-28T{start}:00+08:00",
+                "end_at": f"2026-11-28T{end}:00+08:00",
+            }, 0)
+            self.assertEqual(result["code"], "INVALID_INPUT")
+        result = self.client.submit_leave_event("natural", {
+            "message": "林小满 2026-11-28 8点到10点请假"
+        }, 0)
+        self.assertEqual(result["code"], "INVALID_INPUT")
+        self.assertEqual(self.client.get_dashboard_state()["version"], 0)
+        self.assertFalse(self.client.get_preview_state()["leaves"])
 
     def test_cross_store_transfer_requires_confirmation(self):
         reset = self.client.reset_demo_scenario("reset", "transfer", 0)

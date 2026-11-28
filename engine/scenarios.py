@@ -10,6 +10,11 @@ from .coverage import effective_shifts
 WEEK_START = date(2026, 11, 23)
 FRIDAY = WEEK_START + timedelta(days=4)
 SATURDAY = FRIDAY + timedelta(days=1)
+NAMES = {
+    'E1': '林小满', 'E2': '周拿铁', 'E3': '赵不熬', 'E4': '叶豆豆',
+    'E5': '吴奶盖', 'E6': '陈泡泡', 'E7': '宋小焙', 'E8': '郑半糖',
+    'E9': '唐可颂', 'E10': '苏布丁', 'E53': '许浓缩',
+}
 LOCAL_TIME = timezone(timedelta(hours=8))
 WEEKLY_LIMITS = {'full_time': 40, 'part_time': 24, 'intern': 20}
 
@@ -86,11 +91,11 @@ def _history(rng, employee, fixed, core):
 def _employees(stores, rng):
     people, availability, worked = [], {}, []
     fixed_people = {
-        'E1': ('小李', SENIOR, 4000, (7, 12)),
-        'E2': ('小王', SENIOR, 3000, (7, 12)),
-        'E3': ('小赵', SENIOR, 2800, (7, 12)),
-        'E6': ('小陈', SENIOR, 3400, (7.5, 9.5)),
-        'E7': ('小林', SENIOR, 3500, (7, 12)),
+        'E1': (SENIOR, 4000, (9, 11)),
+        'E2': (SENIOR, 3000, (9, 11)),
+        'E3': (SENIOR, 2800, (9, 11)),
+        'E6': (SENIOR, 3400, (9, 10)),
+        'E7': (SENIOR, 3500, (9, 11)),
     }
     for store in stores:
         core_count = defaultdict(int)
@@ -98,7 +103,7 @@ def _employees(stores, rng):
             number = len(people) + 1
             eid = 'E%d' % number
             fixed = fixed_people.get(eid)
-            profile = fixed[1] if fixed else PROFILES[index % len(PROFILES)]
+            profile = fixed[0] if fixed else PROFILES[index % len(PROFILES)]
             kind, skills, certs, low, high = profile
             windows = _availability(rng, kind)
             group = 'senior' if certs else 'part_time' if kind == 'part_time' else 'service'
@@ -108,12 +113,12 @@ def _employees(stores, rng):
                 # The rotating crew can work any one block on each roster date.
                 windows = dict.fromkeys(windows, (7, 21))
             if fixed:
-                windows[SATURDAY] = fixed[3]
+                windows[SATURDAY] = fixed[2]
                 windows[SATURDAY + timedelta(days=1)] = None
             employee = dict(
-                id=eid, name=fixed[0] if fixed else '模拟员工%03d' % number,
+                id=eid, name=NAMES.get(eid, '模拟员工%03d' % number),
                 employment_type=kind, skills=list(skills), certifications=list(certs),
-                store_id=store['id'], hourly_rate=fixed[2] if fixed else rng.randrange(low, high + 1, 100),
+                store_id=store['id'], hourly_rate=fixed[1] if fixed else rng.randrange(low, high + 1, 100),
                 availability=[_span(day, *window) for day, window in windows.items()
                               if window is not None],
             )
@@ -124,6 +129,14 @@ def _employees(stores, rng):
 
 
 def _blocks(kind, day):
+    if kind == 'transit':
+        return (
+            (7, 9, {'senior': 1, 'part_time': 1, 'service': 1}),
+            (9, 11, {'senior': 1, 'part_time': 2, 'service': 2}),
+            (11, 14, {'senior': 1, 'part_time': 2, 'service': 1}),
+            (14, 16, {'senior': 1, 'part_time': 2, 'service': 1}),
+            (16, 21, {'senior': 1, 'part_time': 1, 'service': 1}),
+        )
     morning_service = 2 if kind == 'transit' or (kind == 'office' and day.weekday() < 5) else 1
     afternoon_service = 2 if kind == 'mall' and day.weekday() >= 5 else 1
     return (
@@ -171,7 +184,7 @@ def _planned_roster(stores, employees, availability, worked, rng):
         start, end = (datetime.fromisoformat(row[key]) for key in ('start_at', 'end_at'))
         hours[WEEK_START, row['employee_id']] += (end - start).total_seconds() / 3600
     shifts, windows = [], []
-    for offset in range(3):
+    for offset in range(2):
         day = SATURDAY + timedelta(days=offset)
         week = day - timedelta(days=day.weekday())
         for store in stores:
@@ -182,7 +195,7 @@ def _planned_roster(stores, employees, availability, worked, rng):
             for start, end, required in _blocks(store['kind'], day):
                 timing = _span(day, start, end)
                 windows.append(dict(timing, store_id=store_id, required=required))
-                focus = day == SATURDAY and store_id == 'S1' and start == 7.5
+                focus = day == SATURDAY and store_id == 'S1' and start == 9
                 # Reserve the on-call and near-limit profiles for the leave scenario.
                 reserved = {'E1', 'E2', 'E3', 'E6', 'E7'} if day == SATURDAY else set()
                 for role, count in required.items():
@@ -225,20 +238,66 @@ def _planned_roster(stores, employees, availability, worked, rng):
     return shifts, windows
 
 
+def _weekday_roster(stores, employees, shifts, worked):
+    """Schedule the five worked days before the Friday snapshot."""
+    fixed = {'E1', 'E2', 'E3', 'E6', 'E7'}
+    hours = defaultdict(float)
+    for row in shifts:
+        start, end = (datetime.fromisoformat(row[key]) for key in ('start_at', 'end_at'))
+        hours[row['employee_id']] += (end - start).total_seconds() / 3600
+    weekday_shifts, demand = [], []
+    for offset in range(5):
+        day = WEEK_START + timedelta(days=offset)
+        for store in stores:
+            crew = [row for row in employees if row['store_id'] == store['id'] and row['id'] not in fixed]
+            choices = {}
+            for start, end in ((7, 13), (13, 19)):
+                active_block = _span(day, start, end)
+                required = dict(senior=1, part_time=2, service=1)
+                demand.append(dict(active_block, store_id=store['id'], required=required))
+                for role, count in required.items():
+                    pool = sorted(
+                        (row for row in crew if _qualifies(row, role)
+                         and hours[row['id']] + end - start <= WEEKLY_LIMITS[row['employment_type']]),
+                        key=lambda row: (hours[row['id']], row['id']),
+                    )
+                    for index in range(count):
+                        choices[start, end, role, index] = [row['id'] for row in pool]
+            assigned = _match_day(choices)
+            crew_by_id = {row['id']: row for row in crew}
+            for start, end, role, index in choices:
+                eid = assigned[start, end, role, index]
+                window = _span(day, start, end)
+                crew_by_id[eid]['availability'].append(window)
+                weekday_shifts.append(dict(window, id='WD%03d' % (len(weekday_shifts) + 1),
+                                           store_id=store['id'], employee_id=eid, role=role,
+                                           status='scheduled'))
+                hours[eid] += end - start
+
+    # Published weekday shifts and their worked hours describe the same intervals.
+    completed = [row for row in worked if row['employee_id'] in fixed]
+    completed.extend({key: row[key] for key in ('employee_id', 'start_at', 'end_at')}
+                     for row in weekday_shifts)
+    return weekday_shifts, demand, completed
+
+
 def make_store_scenario(with_leave=True):
-    """Create an independent Friday-night state for the next three days of staffing."""
+    """Create an independent Friday-night state with seven days of staffing."""
     rng = Random(20261127)
     stores = [dict(id='S%d' % number, name=name, kind=kind, employee_count=count)
               for number, (name, count, kind) in enumerate(STORE_PROFILES, 1)]
     employees, availability, worked = _employees(stores, rng)
     shifts, demand = _planned_roster(stores, employees, availability, worked, rng)
     affected = next(row for row in shifts if row['employee_id'] == 'E1')
+    weekdays, weekday_demand, worked = _weekday_roster(stores, employees, shifts, worked)
+    shifts = weekdays + shifts
+    demand = weekday_demand + demand
     as_of = _span(FRIDAY, 20.5, 21)['start_at']
     leaves = []
     if with_leave:
         leaves.append(dict(
             id='L1', employee_id='E1', start_at=affected['start_at'], end_at=affected['end_at'],
-            reason='身体不适', source_message='店长，我是小李，今晚发烧，明天早上七点半到十一点半的班来不了。',
+            reason='身体不适', source_message='店长，我是林小满，今晚发烧，明天早上九点到十一点的班来不了。',
             status='pending_solve', submitted_at=as_of, affected_shift_ids=[affected['id']],
         ))
     return dict(
@@ -247,7 +306,7 @@ def make_store_scenario(with_leave=True):
         leaves=leaves, events=[], invitations=[], approvals=[], logs=[], processed_requests={},
         snapshots=dict(original=[dict(row) for row in shifts],
                        after_leave=effective_shifts(shifts, leaves),
-                       scope=dict(store_id='S1', **_span(SATURDAY, 7.5, 11.5))),
+                       scope=dict(store_id='S1', **_span(SATURDAY, 9, 11))),
         rules=dict(
             version='chain-demo-v1', timezone='+08:00', weekly_limits=dict(WEEKLY_LIMITS),
             role_requirements=dict(
