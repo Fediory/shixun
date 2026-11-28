@@ -15,8 +15,9 @@ top_level 负责载入最新状态、检查版本、业务调用及统一持久�
 | 函数 | 参数与用途 |
 | --- | --- |
 | submit_leave_event | request_id、payload、expected_version；payload 为结构化请假或 message 加解析 context |
-| handle_candidate_reply | request_id、invitation_id、employee_id、answer、reason、expected_version |
-| approve_or_assign_transfer | request_id、event_id、action、payload、expected_version；action 区分 approve、reject、assign_transfer |
+| handle_candidate_reply | request_id、invitation_id、employee_id、answer、reason、expected_version；answer 为 yes/no/partial，partial 另带 start_at/end_at |
+| approve_or_assign_transfer | request_id、event_id、action、payload、expected_version；action 区分 approve、reject、assign_transfer、confirm_contingency |
+| refresh_agent / expire_invitations | request_id、expected_version；重新规划待处理事件 / 只处理超时邀请 |
 | reset_demo_scenario | request_id、scenario_id、expected_version；重置是明确的写操作 |
 | get_dashboard_state | 无参，只读当前状态与投影 |
 
@@ -47,9 +48,10 @@ request_id 是重试幂等键；相同键相同内容返回原结果，相同键
 - shift：id、employee_id、store_id、role、start_at、end_at、status。时间使用带时区的 ISO 8601，区间为左闭右开。
 - worked_time：employee_id、start_at、end_at；只包含已完成时间，不与未来班次重复计算。
 - leave_event：id、employee_id、start_at、end_at、reason、source_message、status、affected_shift_ids。
-- invitation：id、event_id、employee_id、status、expires_at、schedule_version、reply、reason。
+- invitation：id、event_id、employee_id、status、expires_at、schedule_version、reply、reason；新版另含 assignment（本次具体时段）、message。
+- event 扩展：agent_goal、agent_target、remaining_gaps、agent_plan、agent_runs、agent_trace、reply_windows、confirmed_assignments、cost_summary；旧数据按缺省值兼容。
 - approval_or_transfer：id、event_id、action、status、approver_id、source_store_id、employee_id、evidence。
-- rule_set：version、timezone、weekly_limits、coverage_requirements、cost_rules。
+- rule_set：version、timezone、weekly_limits、coverage_requirements、cost_rules；演示可配置 transfer_minutes、invitation_timeout_minutes。
 - state：schema_version、version、employees、shifts、worked_time、leaves、events、invitations、approvals、snapshots、logs、processed_requests。
 
 员工身份与技能不能合并成同一字段；每个员工在同一时段最多计入一个岗位。自然周按规则时区计算，跨周班次应拆分归属。

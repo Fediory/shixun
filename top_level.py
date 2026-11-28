@@ -3,6 +3,7 @@
 from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from threading import RLock
 
 from engine import api as engine
@@ -17,6 +18,11 @@ DEMO_SCENARIOS = {
     "refusal": "拒绝后顺延",
     "overtime": "主动顶班超限",
     "transfer": "无人可用与借调",
+    "split": "两人分段补班",
+    "partial_reply": "员工只能补部分时段",
+    "extreme": "极端缺人运营预案",
+    "conflict": "协商期间追加请假",
+    "model_failure": "模型故障回退",
 }
 
 
@@ -27,23 +33,37 @@ def _scope_rows(rows, scope):
             and start < datetime.fromisoformat(row["end_at"])]
 
 
-def _seed(scenario):
-    state = load_demo_state()
+def _seed(scenario, agent_mode=None):
+    agent_demo = agent_mode is not None or scenario in ("split", "partial_reply", "extreme", "conflict", "model_failure")
+    fixture = Path(__file__).parent / "engine" / "data" / "agent_demo.sqlite3"
+    state = load_demo_state(fixture) if agent_demo else load_demo_state()
+    if agent_demo:
+        state["agent_mode"] = agent_mode or "rules"
+        state["rules"]["transfer_minutes"] = 30
+        state["rules"]["invitation_timeout_minutes"] = 15
+        state["agent_simulate_failure"] = scenario == "model_failure"
     state["leaves"] = []
     state["scenario"] = scenario
     state["snapshots"]["after_leave"] = deepcopy(state["snapshots"]["original"])
-    if scenario == "transfer":
+    if scenario in ("transfer", "split", "extreme"):
         scope = state["snapshots"]["scope"]
         assigned = {row["employee_id"] for row in _scope_rows(state["shifts"], scope)}
         boundary = datetime.fromisoformat(scope["end_at"])
         for employee in state["employees"]:
-            if (employee["store_id"] == scope["store_id"] and employee["id"] not in assigned
+            if ((employee["store_id"] == scope["store_id"] or scenario == "extreme") and employee["id"] not in assigned
                     and "senior_barista" in employee["certifications"]):
                 employee["availability"] = [
                     dict(window, start_at=max(datetime.fromisoformat(window["start_at"]), boundary).isoformat())
                     for window in employee["availability"]
                     if datetime.fromisoformat(window["end_at"]) > boundary
                 ]
+        if scenario == "split":
+            midpoint = datetime.fromisoformat(scope["start_at"]).replace(hour=9, minute=0).isoformat()
+            for employee in state["employees"]:
+                if employee["id"] == "E2":
+                    employee["availability"] = [dict(start_at=scope["start_at"], end_at=midpoint)]
+                elif employee["id"] == "E21":
+                    employee["availability"] = [dict(start_at=midpoint, end_at=scope["end_at"])]
     return state
 
 
@@ -60,7 +80,8 @@ def _event_view(event, employees, leaves):
     for candidate in event.get("ranking", []):
         eid = candidate["employee_id"]
         order.append(dict(employee_id=eid, hourly_rate=employees[eid]["hourly_rate"],
-                          cost=candidate["cost"], reasons=[]))
+                          cost=candidate["cost"], reasons=[],
+                          plan_reason=candidate.get("plan_reason", "")))
     row["invitation_order"] = [dict(candidate, rank=index) for index, candidate in enumerate(order, 1)]
     row["exclusions"] = [
         dict(employee=item["employee_id"],
@@ -110,7 +131,7 @@ def _projection(state, history):
     events = [_event_view(row, employees, leaves) for row in state["events"]]
     for event in events:
         if event["status"] == "pending_transfer":
-            ranked = engine.find_candidates(state, dict(event["gap"], allow_cross_store=True))
+            ranked = engine.find_candidates(state, dict(event.get("agent_target", event["gap"]), allow_cross_store=True))
             event["transfer_candidates"] = [row["employee_id"] for row in ranked["candidates"]
                                             if row["requires_transfer"]]
     completed = historical_shifts(state, scope["store_id"])
@@ -118,9 +139,11 @@ def _projection(state, history):
     return dict(
         schedule_dates=list(daily), payroll_by_date=daily,
         demo_date=scope["start_at"][:10], demo_leave_scope=scope, scenario=state["scenario"],
+        coverage_demo=state.get("agent_mode") is not None,
         manager_store_id=scope["store_id"], payroll_scope=scope,
         employees=state["employees"], stores=state["stores"], schedule=schedule,
         historical_schedule=completed,
+        transfer_minutes=state["rules"].get("transfer_minutes", 0),
         gaps=[row for row in engine.detect_gaps(state) if row["store_id"] == scope["store_id"]],
         events=events, invitations=state["invitations"], approvals=state["approvals"],
         metrics=state.get("metrics") or engine.calculate_metrics(state),
@@ -139,9 +162,12 @@ def _preview_state(state):
 class LocalDemoClient:
     """In-process business state for one demo session."""
 
-    def __init__(self):
+    def __init__(self, *, agent_mode=None):
+        if agent_mode not in (None, "auto", "rules"):
+            raise ValueError("agent_mode 必须为 auto 或 rules")
         self._lock = RLock()
-        self._state = _seed("normal")
+        self._agent_mode = agent_mode
+        self._state = _seed("normal", agent_mode)
         self._history = []
         self._requests = {}
         self._action_results = {}
@@ -183,7 +209,7 @@ class LocalDemoClient:
             view = _projection(state, [])
             event_ids = response.get("event_ids", []) or [response.get("event_id")]
             for log in state["logs"][len(previous["logs"]):]:
-                log["event_id"] = event_ids[0] if event_ids else None
+                log.setdefault("event_id", event_ids[0] if event_ids else None)
             new_orders = state.get("change_orders", [])[len(previous.get("change_orders", [])):]
             for order in new_orders:
                 event = next(row for row in view["events"] if row["id"] == order["event_id"])
@@ -250,6 +276,12 @@ class LocalDemoClient:
         return self._run(dict(type="approve_or_assign_transfer", request_id=request_id, event_id=event_id,
                               action=action, payload=payload or {}, expected_version=expected_version))
 
+    def refresh_agent(self, request_id, expected_version=None):
+        return self._run(dict(type="refresh", request_id=request_id, expected_version=expected_version))
+
+    def expire_invitations(self, request_id, expected_version=None):
+        return self._run(dict(type="tick", request_id=request_id, expected_version=expected_version))
+
     def reset_demo_scenario(self, request_id, scenario_id="normal", expected_version=None):
         with self._lock:
             version = self._state["version"]
@@ -263,7 +295,7 @@ class LocalDemoClient:
                 return result(False, INVALID_INPUT, "未知演示场景。", version)
             if expected_version is not None and version != expected_version:
                 return result(False, VERSION_CONFLICT, "排班已更新，请重试。", version)
-            self._state = _seed(scenario_id)
+            self._state = _seed(scenario_id, self._agent_mode)
             self._state["version"] = version + 1
             self._history = []
             self._action_results.clear()

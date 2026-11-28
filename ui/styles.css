@@ -164,6 +164,9 @@ a.shift-block.missing:focus-visible {outline: 2px solid #743c14; outline-offset:
     text-align: left;
 }
 .payroll-table :is(th, td):last-child {text-align: right;}
+.candidate-table {min-width: 66rem;}
+.candidate-table :is(th, td):last-child {min-width: 14rem; text-align: left;}
+.candidate-table td {vertical-align: top;}
 @media (max-width: 640px) {
     .payroll-table :is(th, td) {padding: .35rem .2rem; font-size: .83rem;}
 }

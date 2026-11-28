@@ -102,6 +102,21 @@ def validate_assignment(state, assignment):
                 violations.append(_violation('WORKED_TIME_CONFLICT', '与已完成工时重叠',
                                              start_at=row['start_at'], end_at=row['end_at']))
 
+        travel = state['rules'].get('transfer_minutes', 0)
+        if type(travel) not in (int, float) or not math.isfinite(travel) or travel < 0:
+            raise ValueError('借调通勤分钟数必须为非负数')
+        if employee['store_id'] != store_id and travel:
+            travelling = (start - timedelta(minutes=travel), end + timedelta(minutes=travel))
+            busy = active_shifts(state, employee_id) + [row for row in state['worked_time']
+                                                       if row['employee_id'] == employee_id]
+            unavailable = not any(left <= travelling[0] and travelling[1] <= right for left, right in available)
+            conflict = any(_overlaps(travelling, interval(row)) for row in busy)
+            leave_conflict = any(row['employee_id'] == employee_id and _overlaps(travelling, interval(row))
+                                 for row in active_leaves(state))
+            if unavailable or conflict or leave_conflict:
+                violations.append(_violation('TRANSFER_TRAVEL_CONFLICT', '借调往返通勤与空闲时间或原班表冲突',
+                                             travel_minutes=travel))
+
         violations.extend(_limit_violations(state, employee, proposed))
         return _result(violations)
     except (KeyError, TypeError, ValueError, OverflowError) as error:

@@ -32,6 +32,8 @@ python -m streamlit run ui/streamlit_app.py
 
 看板默认从 SQLite 加载初始排班，同一服务进程中的店长和员工共享演示状态。配置 API 后，登录页可选择智能体模型。退出登录保留排班，重置场景或进程重启会恢复样例。入口的员工通道支持工号和密码登录、查看个人班表、提交请假和查看补班进度。本地演示账号为 `E1` / `E1-2026`（林小满），更多账号及共享工作区的密码配置见 `ui/README.md`。旧界面模拟客户端可通过环境变量 `SHIXUN_UI_BACKEND=mock` 选择。联调测试入口为 `python -m unittest test_integration -v`。
 
+店长登记请假时可勾选「允许按时段接力补班」。工作台的「智能体执行」展示决策、待补时段与成本，支持下载执行记录和运行固定场景对照评测。
+
 ## 线上部署与维护
 
 在线演示首选 [Streamlit Community Cloud](https://share.streamlit.io/)。选择 GitHub 仓库 Fediory/shixun、分支 main、入口 ui/streamlit_app.py，Advanced settings 选 Python 3.12。依赖固定在 ui/requirements.txt。部署可使用模拟模式，无需设置模型密钥。部署完成后检查应用可匿名打开，再把实际 HTTPS 地址写入网站仓库的 project/shixun/deployment.json。

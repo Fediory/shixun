@@ -10,7 +10,7 @@ import copy
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .contracts import (
     CONSTRAINT_VIOLATION,
@@ -25,6 +25,8 @@ from .contracts import (
 )
 from .engine_api import validate_engine_api
 from .parser import parse_leave_message
+from .candidate_planner import plan_candidates
+from .coverage_agent import SchedulingAgent, remaining_gaps, record_step, event_costs, explain_result
 
 
 def transition(state, command, engine_api):
@@ -74,6 +76,8 @@ def transition(state, command, engine_api):
             code, message, extra, changed = _approval(working, command, nested_action)
         elif nested_action == "assign_transfer":
             code, message, extra, changed = _assign_transfer(working, command, engine_api)
+        elif nested_action == "confirm_contingency":
+            code, message, extra, changed = _confirm_contingency(working, command)
         else:
             code, message, extra, changed = INVALID_INPUT, "action must be approve, reject or assign_transfer", {}, False
     elif command_type in ("approve", "reject"):
@@ -86,6 +90,8 @@ def transition(state, command, engine_api):
         code, message, extra, changed = _employee_checkin(working, command)
     elif command_type == "agent_review":
         code, message, extra, changed = _apply_agent_review(working, command, engine_api)
+    elif command_type == "tick":
+        code, message, extra, changed = _refresh(working, engine_api, expired_only=True)
     else:
         code, message, extra, changed = INVALID_INPUT, "unsupported workflow command", {}, False
 
@@ -125,6 +131,20 @@ def _submit_leave(state, command, engine_api):
     if canonical:
         context["allow_minutes"] = True
 
+    if isinstance(request_payload, str) and not context.get("disable_model"):
+        try:
+            from .llm_client import get_default_model_client
+            client = get_default_model_client()
+            understand = getattr(client, "understand_leave_event", None) if client else None
+            if understand:
+                intent = understand(request_payload, context)
+                intent["source"] = "model"
+                context["model_client"] = lambda _message, _context: intent
+                context["model_required"] = True
+                context["allow_minutes"] = True
+                context["agent_intent"] = intent
+        except Exception as error:
+            context["model_error"] = type(error).__name__
     parsed = parse_leave_message(request_payload, context)
     if not parsed.get("ok"):
         extra = {
@@ -135,6 +155,8 @@ def _submit_leave(state, command, engine_api):
         }
         if parsed.get("errors"):
             extra["errors"] = parsed["errors"]
+        if context.get("agent_intent"):
+            extra["agent_intent"] = context["agent_intent"]
         return parsed.get("code", NEEDS_INPUT), parsed.get("message", "leave input is incomplete"), extra, False
 
     fields = parsed["fields"]
@@ -172,7 +194,13 @@ def _submit_leave(state, command, engine_api):
                 break
             covered_until = max(covered_until, right)
         if covered_until < end:
-            return INVALID_INPUT, "请假时间须全部落在该员工已排的班段内。", {}, False
+            pending = []
+            if context.get("availability_change") is True:
+                pending = [row["assignment"] for row in state["invitations"]
+                           if row.get("employee_id") == employee_id and row.get("status") == "pending"
+                           and row.get("assignment") and not _is_expired(row)]
+            if not any(left <= start < end <= right for left, right in map(_timestamps, pending)):
+                return INVALID_INPUT, "请假时间须全部落在该员工已排的班段内。", {}, False
     state.setdefault("leaves", []).append(leave)
 
     affected = []
@@ -226,8 +254,12 @@ def _submit_leave(state, command, engine_api):
             "tried": [],
             "replies": [],
             "source_leave_id": leave["id"],
+            "coverage_planning": canonical and (state.get("agent_mode") in ("rules", "auto")
+                                                 or context.get("coverage_planning") is True),
             "affected_shift_id": source_shift.get("id") if source_shift else None,
         }
+        if isinstance(context.get("agent_intent"), dict):
+            event["understood_event"] = copy.deepcopy(context["agent_intent"])
         state.setdefault("events", []).append(event)
         _refresh_event(state, event, engine_api, reason="new leave")
         created.append(event["id"])
@@ -239,9 +271,126 @@ def _submit_leave(state, command, engine_api):
 
 
 def _candidate_reply(state, command, engine_api):
+    invitation = next((row for row in state["invitations"] if row["id"] == command.get("invitation_id")), {})
+    event_id = invitation.get("event_id")
+    event = next((row for row in state["events"] if row["id"] == event_id), {})
+    handler = _candidate_reply_agent if event.get("coverage_planning") or event.get("agent_runs") else _candidate_reply_legacy
+    return handler(state, command, engine_api)
+
+
+def _candidate_reply_agent(state, command, engine_api):
     invitation_id = command.get("invitation_id")
     employee_id = command.get("employee_id")
     answer = str(command.get("answer", "")).lower().strip()
+    if not invitation_id or not employee_id or answer not in ("yes", "no", "partial"):
+        return INVALID_INPUT, "invitation_id, employee_id and answer=yes/no are required", {}, False
+    invitation = next((x for x in state["invitations"] if x.get("id") == invitation_id), None)
+    if invitation is None:
+        return NOT_FOUND, "invitation not found", {}, False
+    event = next((x for x in state["events"] if x.get("id") == invitation.get("event_id")), None)
+    if event is None:
+        return NOT_FOUND, "event not found", {}, False
+    if invitation.get("status") != "pending":
+        return STALE_INVITATION, "invitation is stale or no longer current", {"event_id": event.get("id")}, False
+    if _is_expired(invitation):
+        invitation["status"] = "expired"
+        event.setdefault("tried", []).append(employee_id)
+        event.pop("expires_at", None)
+        _refresh_event(state, event, engine_api, reason="invitation expired")
+        return STALE_INVITATION, "invitation has expired", {"event_id": event.get("id")}, True
+    if (
+        invitation.get("schedule_version") != _version(state)
+        or invitation.get("employee_id") != employee_id
+        or event.get("status") != "negotiating"
+        or event.get("candidate") != employee_id
+    ):
+        return STALE_INVITATION, "invitation is stale or no longer current", {"event_id": event.get("id")}, False
+
+    assignment = copy.deepcopy(invitation.get("assignment", event["gap"]))
+    assignment.update(employee_id=employee_id, event_id=event["id"])
+    if answer == "partial" or (answer == "yes" and (command.get("start_at") or command.get("end_at"))):
+        if "start_at" not in assignment:
+            return INVALID_INPUT, "分段回复请使用新版排班工作台。", {}, False
+        try:
+            left, right = _timestamps(assignment)
+            offered = {key: command[key] for key in ("start_at", "end_at")}
+            start, end = _timestamps(offered)
+            if start.utcoffset() is None or end.utcoffset() is None or not left <= start < end <= right:
+                raise ValueError
+            assignment.update(start_at=start.isoformat(), end_at=end.isoformat())
+            answer = "partial"
+        except (KeyError, ValueError, TypeError):
+            return INVALID_INPUT, "可补时段必须在本次邀请时段内，且结束晚于开始。", {}, False
+    reason = command.get("reason", "")
+    if "start_at" in event["gap"]:
+        record_step(event, "observe_reply", {"invitation_id": invitation_id, "employee_id": employee_id},
+                    {"answer": answer, "reason": reason, "assignment": assignment}, "收到员工回复，更新本事件约束")
+    event.setdefault("replies", []).append({
+        "invitation_id": invitation_id,
+        "employee_id": employee_id,
+        "answer": answer,
+        "reason": reason,
+    })
+    if answer == "no":
+        invitation.update({"status": "rejected", "reply": "no", "reason": reason})
+        event.setdefault("tried", []).append(employee_id)
+        _refresh_event(state, event, engine_api, reason="candidate rejected")
+        _log(state, "candidate rejected invitation %s" % invitation_id)
+        return OK, "candidate rejection recorded and next candidate selected", {"event_id": event["id"]}, True
+
+    validation = engine_api.validate_assignment(copy.deepcopy(state), assignment)
+    if "start_at" in event["gap"]:
+        gaps = remaining_gaps(state, event, engine_api)
+        if not any(_timestamps(gap)[0] <= _timestamps(assignment)[0]
+                   and _timestamps(assignment)[1] <= _timestamps(gap)[1] for gap in gaps):
+            validation = {"valid": False, "violations": [{"message": "岗位缺口已改变，需要重新规划。"}]}
+        record_step(event, "validate_assignment", assignment, validation, "确认前使用最新班表校验")
+    if not _valid_validation(validation):
+        violations = _violations(validation)
+        invitation.update({"status": "rejected", "reply": "yes", "reason": "; ".join(violations)})
+        event.setdefault("tried", []).append(employee_id)
+        _refresh_event(state, event, engine_api, reason="acceptance revalidation failed")
+        return CONSTRAINT_VIOLATION, "candidate acceptance failed hard-constraint validation", {
+            "event_id": event["id"],
+            "violations": violations,
+        }, True
+
+    invitation.update({"status": "accepted", "reply": answer, "reason": reason})
+    if answer == "partial":
+        event.setdefault("reply_windows", {})[employee_id] = {
+            key: assignment[key] for key in ("start_at", "end_at")}
+    shift_id = "replacement-" + event["id"]
+    if "start_at" in event["gap"]:
+        shift_id += "-" + invitation_id
+    shift = _make_shift(assignment, employee_id, shift_id, state)
+    _append_shift(state, shift)
+    if "start_at" in event["gap"]:
+        return _finish_agent_assignment(state, event, shift, engine_api)
+    event.update({
+        "status": "completed",
+        "replacement": employee_id,
+        "replacement_cost": _shift_cost(state, shift),
+        "completed_at": _now(),
+    })
+    state.setdefault("change_orders", []).append({
+        "id": _next_id(state["change_orders"], "CO"),
+        "event_id": event["id"],
+        "before": {"employee_id": event.get("absent"), "gap": copy.deepcopy(event["gap"])},
+        "after": {"employee_id": employee_id, "shift_id": shift["id"]},
+        "reason": "candidate accepted",
+    })
+    _refresh_pending_events(state, engine_api, exclude={event["id"]})
+    _update_metrics(state, engine_api, stage="final")
+    _log(state, "candidate accepted invitation %s" % invitation_id)
+    return OK, "candidate accepted and schedule updated", {"event_id": event["id"]}, True
+
+
+def _candidate_reply_legacy(state, command, engine_api):
+    invitation_id = command.get("invitation_id")
+    employee_id = command.get("employee_id")
+    answer = str(command.get("answer", "")).lower().strip()
+    if answer == "partial":
+        answer = "yes"
     if not invitation_id or not employee_id or answer not in ("yes", "no"):
         return INVALID_INPUT, "invitation_id, employee_id and answer=yes/no are required", {}, False
     invitation = next((x for x in state["invitations"] if x.get("id") == invitation_id), None)
@@ -361,11 +510,142 @@ def _approval(state, command, command_type):
     else:
         event["status"] = "unresolved"
         message = "emergency transfer proposal rejected; gap remains unresolved"
+    if "start_at" in event["gap"]:
+        record_step(event, "record_manager_decision", {"action": action}, {"status": event["status"]},
+                    "店长批准借调，等待员工确认" if action == "approve" else "店长驳回借调，缺口保留")
     _log(state, "%s %s" % (action, event_id))
     return OK, message, {"event_id": event_id, "approval_id": approval["id"]}, True
 
 
+def _confirm_contingency(state, command):
+    event = next((row for row in state["events"] if row["id"] == command.get("event_id")), None)
+    if event is None:
+        return NOT_FOUND, "找不到事件。", {}, False
+    proposal = event.get("proposal", {})
+    option_id = command.get("payload", {}).get("option_id")
+    if (event["status"] != "unresolved" or proposal.get("type") != "operational_contingency"
+            or option_id not in {row["id"] for row in proposal["options"]}):
+        return INVALID_INPUT, "请选择当前事件中的有效运营预案。", {}, False
+    proposal.update(approved=True, selected_option=option_id, confirmed_at=_now())
+    record_step(event, "confirm_contingency", {"option_id": option_id}, {"status": "unresolved"},
+                "店长确认运营预案，未补齐岗位继续显示缺口")
+    _log(state, "运营预案已确认，岗位缺口仍待解决：%s" % event["id"])
+    return OK, "已记录店长决定，岗位缺口继续保留。", {"event_id": event["id"]}, True
+
+
+def _finish_agent_assignment(state, event, shift, engine_api):
+    event.setdefault("confirmed_assignments", []).append(copy.deepcopy(shift))
+    event["replacement"] = shift["employee_id"]
+    event["replacement_cost"] = sum(_shift_cost(state, row) for row in event["confirmed_assignments"])
+    record_step(event, "commit_assignment", shift, {"shift_id": shift["id"]}, "员工已确认，合规班次写入班表")
+    gaps = remaining_gaps(state, event, engine_api)
+    event["remaining_gaps"] = gaps
+    record_step(event, "verify_coverage", event["gap"], gaps,
+                "仍有缺口，继续规划" if gaps else "本事件涉及的岗位时段已全部覆盖")
+    if gaps:
+        _refresh_event(state, event, engine_api, reason="partial coverage")
+    else:
+        event.update(status="completed", candidate=None, completed_at=_now())
+        event.pop("proposal", None)
+        state.setdefault("change_orders", []).append({
+            "id": _next_id(state["change_orders"], "CO"), "event_id": event["id"],
+            "before": {"employee_id": event.get("absent"), "gap": copy.deepcopy(event["gap"])},
+            "after": {"assignments": copy.deepcopy(event["confirmed_assignments"])},
+            "reason": "员工逐段确认，复查岗位覆盖通过",
+            "agent_trace": copy.deepcopy(event.get("agent_trace", [])),
+        })
+    _refresh_pending_events(state, engine_api, exclude={event["id"]})
+    _update_metrics(state, engine_api, stage="final")
+    costs = event_costs(state, event, engine_api)
+    record_step(event, "build_change_report", event["gap"], costs, "汇总调整依据与实际确认后的成本变化")
+    explain_result(event)
+    if event.get("status") == "completed":
+        order = next(row for row in reversed(state["change_orders"]) if row["event_id"] == event["id"])
+        order["agent_trace"] = copy.deepcopy(event.get("agent_trace", []))
+        order["result_explanation"] = copy.deepcopy(event.get("result_explanation", {}))
+        order["cost_summary"] = copy.deepcopy(event.get("cost_summary", {}))
+    _log(state, "员工 %s 已补班：%s 至 %s" % (shift["employee_id"], shift["start_at"], shift["end_at"]))
+    return OK, "已登记本段补班，继续处理剩余缺口。" if gaps else "已补齐岗位缺口并生成变更单。", {"event_id": event["id"]}, True
+
+
 def _assign_transfer(state, command, engine_api):
+    event_id = command.get("event_id")
+    event = next((row for row in state["events"] if row["id"] == event_id), {})
+    handler = _assign_transfer_agent if event.get("coverage_planning") or event.get("agent_runs") else _assign_transfer_legacy
+    return handler(state, command, engine_api)
+
+
+def _assign_transfer_agent(state, command, engine_api):
+    event_id = command.get("event_id")
+    event = next((x for x in state["events"] if x.get("id") == event_id), None)
+    if event is None:
+        return NOT_FOUND, "event not found", {}, False
+    if event.get("status") != "pending_transfer":
+        return CONSTRAINT_VIOLATION, "event is not waiting for transfer assignment", {"event_id": event_id}, False
+    payload = command.get("payload", {})
+    if not isinstance(payload, dict):
+        return INVALID_INPUT, "transfer payload must be a mapping", {}, False
+    employee_id = payload.get("employee_id") or payload.get("employee")
+    if not employee_id:
+        return NEEDS_INPUT, "transfer employee_id is required", {"questions": ["Provide the employee to transfer."]}, False
+    canonical = "start_at" in event["gap"]
+    if payload.get("confirmed") is False or (canonical and payload.get("confirmed") is not True):
+        return NEEDS_INPUT, "transfer requires explicit employee confirmation", {"questions": ["Confirm the transfer employee and shift."]}, False
+    if canonical:
+        source = next((row.get("store_id") for row in state["employees"]
+                       if _employee_id(row) == employee_id), None)
+        if not source or source == event["gap"]["store_id"]:
+            return CONSTRAINT_VIOLATION, "请选择其他门店的员工。", {}, False
+        payload = dict(payload, source_store_id=source, destination_store_id=event["gap"]["store_id"])
+    assignment = copy.deepcopy(event.get("agent_target", event["gap"]))
+    assignment.update({
+        "employee_id": employee_id,
+        "event_id": event_id,
+        "source_store_id": payload.get("source_store_id"),
+        "destination_store_id": payload.get("destination_store_id", state.get("store_id")),
+        "borrowed": True,
+    })
+    blocked = _candidate_block_reason(state, employee_id, event["gap"], ignore_event=event_id)
+    validation = engine_api.validate_assignment(copy.deepcopy(state), assignment)
+    violations = _violations(validation)
+    if blocked:
+        violations.append(blocked)
+    if canonical:
+        gaps = remaining_gaps(state, event, engine_api)
+        if not any(_timestamps(gap)[0] <= _timestamps(assignment)[0]
+                   and _timestamps(assignment)[1] <= _timestamps(gap)[1] for gap in gaps):
+            _refresh_event(state, event, engine_api, reason="schedule changed")
+            return CONSTRAINT_VIOLATION, "缺口已改变，已重新规划。", {"event_id": event_id}, True
+    if violations:
+        return CONSTRAINT_VIOLATION, "transfer assignment failed validation", {
+            "event_id": event_id,
+            "violations": violations,
+        }, False
+    shift = _make_shift(assignment, employee_id, "transfer-" + event_id + "-" + str(len(event.get("confirmed_assignments", []))), state)
+    shift.update({"borrowed": True, "source_store_id": payload.get("source_store_id")})
+    _append_shift(state, shift)
+    if canonical:
+        event["transfer"] = copy.deepcopy(payload)
+        for approval in state.get("approvals", []):
+            if approval.get("event_id") == event_id and approval.get("action") == "approve":
+                approval["status"] = "executed"
+        return _finish_agent_assignment(state, event, shift, engine_api)
+    event.update({"status": "completed", "replacement": employee_id, "transfer": copy.deepcopy(payload)})
+    for approval in state.get("approvals", []):
+        if approval.get("event_id") == event_id and approval.get("action") == "approve":
+            approval["status"] = "executed"
+    state.setdefault("change_orders", []).append({
+        "id": _next_id(state["change_orders"], "CO"),
+        "event_id": event_id,
+        "after": {"employee_id": employee_id, "shift_id": shift["id"], "borrowed": True},
+        "reason": "confirmed cross-store transfer",
+    })
+    _refresh_pending_events(state, engine_api, exclude={event_id})
+    _log(state, "transfer assigned for %s" % event_id)
+    return OK, "transfer confirmed and schedule updated", {"event_id": event_id}, True
+
+
+def _assign_transfer_legacy(state, command, engine_api):
     event_id = command.get("event_id")
     event = next((x for x in state["events"] if x.get("id") == event_id), None)
     if event is None:
@@ -488,10 +768,13 @@ def _apply_agent_review(state, command, engine_api):
     return OK, "候选顺位已更新，补班邀请已同步。", {"event_id": event["id"]}, True
 
 
-def _refresh(state, engine_api):
+def _refresh(state, engine_api, expired_only=False):
     changed = False
     for event in list(state.get("events", [])):
-        if event.get("status") == "negotiating":
+        if expired_only and not any(row.get("event_id") == event["id"] and row.get("status") == "pending"
+                                    and _is_expired(row) for row in state.get("invitations", [])):
+            continue
+        if event.get("status") in ("negotiating", "unresolved", "pending_approval", "pending_transfer"):
             _refresh_event(state, event, engine_api, reason="manual refresh")
             changed = True
     if changed:
@@ -538,8 +821,13 @@ def _refresh_pending_events(state, engine_api, exclude=None):
             gap = event.get("gap", {})
             if candidate:
                 blocked = _candidate_block_reason(state, candidate, gap, ignore_event=event.get("id"))
-                if "start_at" in gap:
-                    blocked = not _valid_validation(engine_api.validate_assignment(state, dict(gap, employee_id=candidate)))
+                if event.get("coverage_planning") or event.get("agent_runs"):
+                    invitation = next((row for row in state["invitations"] if row["id"] == event.get("invitation_id")), {})
+                    assignment = invitation.get("assignment", dict(gap, employee_id=candidate))
+                    blocked = not _valid_validation(engine_api.validate_assignment(state, assignment))
+                    blocked = blocked or not any(_timestamps(row)[0] <= _timestamps(assignment)[0]
+                                                 and _timestamps(assignment)[1] <= _timestamps(row)[1]
+                                                 for row in remaining_gaps(state, event, engine_api))
                 if blocked:
                     _refresh_event(state, event, engine_api, reason="schedule changed")
 
@@ -547,8 +835,16 @@ def _refresh_pending_events(state, engine_api, exclude=None):
 def _refresh_event(state, event, engine_api, reason="refresh", review=None):
     for invitation in state.get("invitations", []):
         if invitation.get("event_id") == event.get("id") and invitation.get("status") == "pending":
-            invitation.update({"status": "invalidated", "reason": reason})
+            expired = _is_expired(invitation)
+            invitation.update({"status": "expired" if expired else "invalidated", "reason": reason})
+            if expired:
+                event.setdefault("tried", []).append(invitation["employee_id"])
+                event.pop("expires_at", None)
+                reason = "invitation expired"
     event["status"] = "pending_solve"
+    if event.get("coverage_planning") or event.get("agent_runs"):
+        _refresh_agent_event(state, event, engine_api, reason)
+        return
     raw = engine_api.find_candidates(copy.deepcopy(state), copy.deepcopy(event["gap"]))
     excluded = []
     if isinstance(raw, dict):
@@ -582,8 +878,18 @@ def _refresh_event(state, event, engine_api, reason="refresh", review=None):
         event["agent_review"] = copy.deepcopy(review)
     else:
         event.pop("agent_review", None)
+        if ranking and "start_at" not in event["gap"]:
+            ranking, plan = plan_candidates(state, event["gap"], ranking)
+            plan.update(time=_now(), trigger=reason, state_version=_version(state))
+            event.setdefault("decision_history", []).append(plan)
     event["ranking"], event["excluded"] = ranking, excluded
     if not ranking:
+        event.setdefault("decision_history", []).append({
+            "source": "rules", "reason": "没有合规候选人，建议申请跨店借调",
+            "candidate_ids": [], "baseline_ids": [], "time": _now(),
+            "trigger": reason, "state_version": _version(state),
+        })
+        _log(state, "补班规划 %s：无合规候选人，转借调审批" % event["id"])
         event.update({
             "status": "pending_approval",
             "candidate": None,
@@ -610,6 +916,49 @@ def _refresh_event(state, event, engine_api, reason="refresh", review=None):
     }
     state.setdefault("invitations", []).append(invitation)
     event["invitation_id"] = invitation["id"]
+
+
+def _refresh_agent_event(state, event, engine_api, reason):
+    outcome = SchedulingAgent(engine_api).plan(state, event, reason)
+    kind = outcome["kind"]
+    event["candidate"] = None
+    if kind == "covered":
+        event.update(status="completed", completed_at=_now())
+        return
+    if kind == "contingency":
+        event["status"] = "unresolved"
+        return
+    plan = outcome["plan"]
+    assignment = plan["assignments"][0]
+    if kind == "transfer":
+        event.update(status="pending_approval", proposal=dict(
+            type="cross_store_transfer", gap=copy.deepcopy(event["agent_target"]),
+            suggested_employee=assignment["employee_id"], cost_cents=plan["cost_cents"],
+            message="已验证借调候选的岗位、工时和原班表冲突，等待店长审批及员工确认。"))
+        record_step(event, "request_transfer_approval", assignment, {"status": "pending_approval"},
+                    "借调方案提交店长审批")
+        return
+    event.pop("proposal", None)
+    chosen = assignment["employee_id"]
+    ranked = event.get("ranking", [])
+    selected = next((row for row in ranked if row["employee_id"] == chosen), None)
+    if selected is None:
+        candidates = engine_api.find_candidates(state, assignment)["candidates"]
+        selected = next(row for row in candidates if row["employee_id"] == chosen)
+    selected = dict(selected, plan_reason=event["agent_runs"][-1]["summary"])
+    event["ranking"] = [selected] + [row for row in ranked if row["employee_id"] != chosen]
+    event.update(status="negotiating", candidate=chosen)
+    invitation = dict(id=_next_id(state["invitations"], "INV"), event_id=event["id"],
+                      employee_id=chosen, assignment=copy.deepcopy(assignment), status="pending",
+                      expires_at=event.get("expires_at") or (datetime.now(timezone.utc) + timedelta(
+                          minutes=state["rules"].get("invitation_timeout_minutes", 15))).isoformat(),
+                      schedule_version=_version(state), reply=None, reason="",
+                      message="请确认能否补 %s 至 %s 的 %s 岗位，可回复同意、拒绝或能补的时段。" %
+                              (assignment["start_at"], assignment["end_at"], assignment["role"]))
+    state["invitations"].append(invitation)
+    event["invitation_id"] = invitation["id"]
+    record_step(event, "send_simulated_invitation", assignment,
+                {"invitation_id": invitation["id"], "message": invitation["message"]}, "已模拟发出邀请，等待员工回复")
 
 
 def _valid_validation(validation):
