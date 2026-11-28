@@ -1,5 +1,7 @@
 """Streamlit entry point. Run with python -m streamlit run ui/streamlit_app.py."""
 from datetime import date as calendar_date, datetime, timedelta
+from hashlib import sha256
+from hmac import compare_digest
 from html import escape
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import top_level
+from shared_store import SharedScheduleStore, StoreUnavailable
 from ui.mock_client import DATE, SCENARIOS, TZ, MockClient
 
 ROLES = {
@@ -38,6 +41,22 @@ EMPLOYMENT_TYPES = {"full_time": "全职", "part_time": "兼职", "intern": "实
 SKILLS = {"coffee": "咖啡制作", "service": "门店服务"}
 
 
+def _setting(name):
+    value = os.getenv(name)
+    if value is not None:
+        return value
+    try:
+        return st.secrets.get(name)
+    except FileNotFoundError:
+        return None
+
+
+@st.cache_resource
+def shared_client(database_url, sqlite_path):
+    store = SharedScheduleStore(database_url=database_url, sqlite_path=sqlite_path)
+    return top_level.SharedScheduleClient(store)
+
+
 def get_client():
     if os.getenv("SHIXUN_UI_BACKEND") == "mock":
         if "mock_client" not in st.session_state:
@@ -49,7 +68,11 @@ def get_client():
 
 
 def save_action_result(method, version, *args, **kwargs):
-    st.session_state.feedback = method(uuid4().hex, *args, expected_version=version, **kwargs)
+    try:
+        response = method(uuid4().hex, *args, expected_version=version, **kwargs)
+    except StoreUnavailable as error:
+        response = dict(ok=False, message=str(error), questions=[])
+    st.session_state.feedback = response
 
 
 def run_action(method, version, *args, **kwargs):
@@ -269,6 +292,28 @@ def order_content(order, names):
     )
 
 
+def submit_manual_leave(client, version, day):
+    start = st.session_state[f"leave_start_{day}"]
+    end = st.session_state[f"leave_end_{day}"]
+    if end <= start:
+        st.session_state.feedback = dict(ok=False, message="结束时间要晚于开始时间。", questions=[])
+        return
+    midnight = datetime.fromisoformat(f"{day}T00:00:00+08:00")
+    save_action_result(client.submit_leave_event, version, dict(
+        employee_id=st.session_state[f"leave_employee_{day}"],
+        start_at=(midnight + timedelta(minutes=start)).isoformat(),
+        end_at=(midnight + timedelta(minutes=end)).isoformat(),
+        reason=st.session_state[f"leave_reason_{day}"],
+    ))
+
+
+def submit_natural_leave(client, version, day):
+    save_action_result(client.submit_leave_event, version, dict(
+        message=st.session_state.get(f"leave_message_{day}", ""),
+        context={"simulate_unavailable": st.session_state.get(f"leave_unavailable_{day}", False)},
+    ))
+
+
 def show_leave_form(client, version, data, names, day, *, expanded=False):
     first_shift = next((row for row in data.get("schedule", []) if row["start_at"].startswith(day)), None)
     start_minute, end_minute = 420, 660
@@ -284,11 +329,12 @@ def show_leave_form(client, version, data, names, day, *, expanded=False):
         mode = st.radio("登记方式", ("填请假单", "粘贴请假消息"), horizontal=True)
         if mode == "粘贴请假消息":
             with st.form(f"natural_leave_{day}"):
-                message = st.text_area("请假消息", placeholder=f"{example_name} {day} {clock(start_minute)}到{clock(end_minute)}请假".strip())
-                unavailable = st.checkbox("模拟模型不可用") if isinstance(client, MockClient) else False
-                if st.form_submit_button("提交请假消息", type="primary", width="stretch"):
-                    run_action(client.submit_leave_event, version,
-                               {"message": message, "context": {"simulate_unavailable": unavailable}})
+                st.text_area("请假消息", key=f"leave_message_{day}",
+                             placeholder=f"{example_name} {day} {clock(start_minute)}到{clock(end_minute)}请假".strip())
+                if isinstance(client, MockClient):
+                    st.checkbox("模拟模型不可用", key=f"leave_unavailable_{day}")
+                st.form_submit_button("提交请假消息", type="primary", width="stretch",
+                                      on_click=submit_natural_leave, args=(client, version, day))
             return
 
         local = [e["id"] for e in data.get("employees", [])
@@ -299,25 +345,21 @@ def show_leave_form(client, version, data, names, day, *, expanded=False):
         with st.form(f"manual_leave_{day}"):
             default_employee = first_shift["employee_id"] if first_shift else None
             index = local.index(default_employee) if default_employee in local else 0
-            employee = st.selectbox("请假员工", local, index=index, format_func=lambda key: names[key])
+            st.selectbox("请假员工", local, index=index, format_func=lambda key: names[key],
+                         key=f"leave_employee_{day}")
             start_col, end_col = st.columns(2)
             step = 60 if isinstance(client, MockClient) else 30
             start_index = start_minute // step
             end_index = min(1440, end_minute + step - 1) // step
             with start_col:
-                start = st.selectbox("开始时间", range(0, 1440, step), index=start_index, format_func=clock)
+                st.selectbox("开始时间", range(0, 1440, step), index=start_index, format_func=clock,
+                             key=f"leave_start_{day}")
             with end_col:
-                end = st.selectbox("结束时间", range(step, 1441, step), index=end_index - 1, format_func=clock)
-            reason = st.text_input("请假原因（选填）")
-            if st.form_submit_button("提交请假", type="primary", width="stretch"):
-                if end <= start:
-                    st.error("结束时间要晚于开始时间，请调整后再提交。")
-                    return
-                midnight = datetime.fromisoformat(f"{day}T00:00:00+08:00")
-                start_at = (midnight + timedelta(minutes=start)).isoformat()
-                end_at = (midnight + timedelta(minutes=end)).isoformat()
-                run_action(client.submit_leave_event, version,
-                           dict(employee_id=employee, start_at=start_at, end_at=end_at, reason=reason))
+                st.selectbox("结束时间", range(step, 1441, step), index=end_index - 1, format_func=clock,
+                             key=f"leave_end_{day}")
+            st.text_input("请假原因（选填）", key=f"leave_reason_{day}")
+            st.form_submit_button("提交请假", type="primary", width="stretch",
+                                  on_click=submit_manual_leave, args=(client, version, day))
 
 
 def show_events(client, version, data, names, active):
@@ -631,15 +673,42 @@ def show_directory(data, store_id, date):
                 st.caption("当天暂无排班。")
 
 
-def show_manager_entry():
+def login_team(password):
+    expected = sha256(password.encode()).digest()
+    entered = st.session_state.get("team_password_input", "")
+    if compare_digest(sha256(entered.encode()).digest(), expected):
+        st.session_state.team_access = expected
+        st.session_state.pop("team_login_error", None)
+    else:
+        st.session_state.team_login_error = True
+
+
+def show_manager_entry(team_password=None):
     with st.container(key="manager_entry"):
         st.title("门店排班")
         st.write("查看一周班表，处理请假和补班。")
         with st.container(border=True):
             st.subheader("店长登录")
-            if st.button("以演示店长登录", type="primary", width="stretch"):
-                st.session_state.manager_demo = True
-                st.rerun()
+            if team_password is None:
+                if st.button("以演示店长登录", type="primary", width="stretch"):
+                    st.session_state.manager_demo = True
+                    st.rerun()
+                return
+            with st.form("team_login", clear_on_submit=True):
+                st.text_input("团队访问口令", type="password", key="team_password_input")
+                st.form_submit_button("进入共享工作台", type="primary", width="stretch",
+                                      on_click=login_team, args=(team_password,))
+            if st.session_state.get("team_login_error"):
+                st.error("访问口令不正确。")
+
+
+@st.fragment(run_every="8s")
+def sync_workspace(client, displayed_version):
+    try:
+        if client.get_revision() != displayed_version:
+            st.rerun()
+    except StoreUnavailable:
+        st.caption("共享连接暂不可用，正在等待重新连接。")
 
 
 def day_label(value, *, short=False):
@@ -859,17 +928,38 @@ def show_feedback():
 def main():
     st.set_page_config(page_title="门店排班", layout="wide", initial_sidebar_state="auto")
     st.html(f"<style>{STYLE_PATH.read_text(encoding='utf-8')}</style>")
-    if not st.session_state.get("manager_demo"):
-        show_manager_entry()
-        return
-    client = get_client()
-    response = client.get_dashboard_state()
+    database_url = _setting("SHIXUN_DATABASE_URL")
+    sqlite_path = _setting("SHIXUN_SQLITE_PATH")
+    is_shared = bool(database_url or sqlite_path)
+    if is_shared:
+        password = _setting("SHIXUN_TEAM_PASSWORD")
+        if not isinstance(password, str) or not password.strip():
+            st.error("共享工作台需要配置团队访问口令。")
+            return
+        access = st.session_state.get("team_access", b"")
+        if not compare_digest(access, sha256(password.encode()).digest()):
+            show_manager_entry(password)
+            return
+        try:
+            client = shared_client(database_url, sqlite_path)
+            response = client.get_dashboard_state()
+        except (StoreUnavailable, ValueError) as error:
+            st.error(str(error))
+            return
+    else:
+        if not st.session_state.get("manager_demo"):
+            show_manager_entry()
+            return
+        client = get_client()
+        response = client.get_dashboard_state()
     if not response["ok"]:
         st.title("门店排班")
         st.error(response["message"])
         return
     data = response["data"]
     version = response["version"]
+    if is_shared:
+        sync_workspace(client, version)
     default_day = data.get("demo_date") or next(
         (row["start_at"][:10] for row in data.get("schedule", [])), DATE)
     days = tuple(data.get("schedule_dates") or (default_day,))
@@ -898,19 +988,23 @@ def main():
             st.markdown(f"**{store_name or '门店排班'}**")
             st.caption("店长工作台")
             if st.button("退出登录", width="stretch"):
-                for key in ("manager_demo", "mock_client", "local_client", "feedback",
+                for key in ("manager_demo", "team_access", "mock_client", "local_client", "feedback",
                             "workspace_page", "schedule_day", "show_schedule", "roster_date"):
                     st.session_state.pop(key, None)
                 st.rerun()
             st.divider()
-            with st.expander("演示控制"):
-                selected = st.selectbox("演示场景", SCENARIOS, format_func=SCENARIOS.get)
-                st.button("加载选中场景", width="stretch", on_click=save_action_result,
-                          args=(client.reset_demo_scenario, version, selected))
-                st.button("重置当前场景", width="stretch", on_click=save_action_result,
-                          args=(client.reset_demo_scenario, version, scenario or "normal"))
-                if scenario:
-                    st.caption(f"当前场景 · {SCENARIOS.get(scenario, scenario)}")
+            if is_shared:
+                st.caption(f"团队共享 · 版本 {version}")
+                st.button("刷新共享排班", width="stretch")
+            else:
+                with st.expander("演示控制"):
+                    selected = st.selectbox("演示场景", SCENARIOS, format_func=SCENARIOS.get)
+                    st.button("加载选中场景", width="stretch", on_click=save_action_result,
+                              args=(client.reset_demo_scenario, version, selected))
+                    st.button("重置当前场景", width="stretch", on_click=save_action_result,
+                              args=(client.reset_demo_scenario, version, scenario or "normal"))
+                    if scenario:
+                        st.caption(f"当前场景 · {SCENARIOS.get(scenario, scenario)}")
 
     heading, action = st.columns([3, 1], vertical_alignment="center")
     with heading:
@@ -918,7 +1012,8 @@ def main():
         st.title(title)
         label = (f"{day_label(days[0])} 至 {day_label(days[-1])}"
                  if schedule_open and len(days) > 1 else day_label(date))
-        st.caption(f"{label} · 演示数据" if scenario else label)
+        st.caption(f"{label} · 团队共享" if is_shared else
+                   f"{label} · 独立演示会话" if scenario else label)
     with action:
         if schedule_open:
             st.button("返回工作台", width="stretch", on_click=close_schedule)

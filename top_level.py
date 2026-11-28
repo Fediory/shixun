@@ -135,7 +135,7 @@ class LocalDemoClient:
         with self._lock:
             return self._apply(command)
 
-    def _apply(self, command):
+    def _apply(self, command, *, cache_response=True):
         previous = self._state
         payload = command.get("payload")
         if command["type"] == "submit_leave_event":
@@ -147,7 +147,7 @@ class LocalDemoClient:
                 command = dict(command, payload=dict(payload, context=context))
         request_id = command.get("request_id")
         state, response = transition(previous, command, engine)
-        cached = self._action_results.get(request_id)
+        cached = self._action_results.get(request_id) if cache_response else None
         if cached and cached[0] == command:
             return deepcopy(cached[1])
         changed = state["version"] != previous["version"]
@@ -175,7 +175,7 @@ class LocalDemoClient:
                                       description=response["message"], schedule=view["schedule"], gaps=view["gaps"]))
             self._state = state
         response["data"] = deepcopy(_projection(self._state, self._history))
-        if changed and request_id:
+        if cache_response and changed and request_id:
             self._action_results[request_id] = deepcopy((command, response))
         return response
 
@@ -214,6 +214,52 @@ class LocalDemoClient:
             if request_id:
                 self._requests[request_id] = (fingerprint, deepcopy(response))
             return response
+
+
+class SharedScheduleClient(LocalDemoClient):
+    """Same staffing commands, backed by one durable team workspace."""
+
+    def __init__(self, store):
+        self._lock = RLock()
+        self._store = store
+
+    def _initialize(self):
+        self._store.initialize(lambda: _seed("normal"))
+
+    def get_revision(self):
+        self._initialize()
+        return self._store.revision()
+
+    def get_dashboard_state(self):
+        self._initialize()
+        document = self._store.read()
+        state = document["state"]
+        return result(True, OK, "已加载团队排班。", state["version"],
+                      _projection(state, document["history"]))
+
+    def _run(self, command):
+        if not command.get("request_id") or command.get("expected_version") is None:
+            return result(False, INVALID_INPUT, "共享操作需要请求编号和最新排班版本。")
+        self._initialize()
+
+        def execute(document):
+            self._state, self._history = document["state"], document["history"]
+            response = self._apply(command, cache_response=False)
+            # The workflow retains the command fingerprint and result metadata.
+            # Reconstruct the dashboard from the current revision when replaying a request.
+            record = self._state["processed_requests"].get(command["request_id"])
+            if record:
+                record["result"].pop("data", None)
+            response["version"] = self._state["version"]
+            if response["code"] == VERSION_CONFLICT:
+                response["message"] = "队友已更新排班。页面已刷新，请核对后再提交。"
+            return dict(state=self._state, history=self._history), response
+
+        with self._lock:
+            return self._store.update(execute)
+
+    def reset_demo_scenario(self, request_id, scenario_id="normal", expected_version=None):
+        return result(False, INVALID_INPUT, "共享排班保留团队修改，不能用演示场景覆盖。", self.get_revision())
 
 
 _client = LocalDemoClient()

@@ -33,7 +33,20 @@ python -m streamlit run ui/streamlit_app.py
 
 网站入口位于 https://fediory.com/project/shixun/ 。看板由 ui/ 维护，业务状态与接口由 top_level.py、workflow/ 和 engine/ 维护。前端与业务改动在本仓库联调后发布，GitHub Pages 入口与应用分开更新。
 
-目前演示以 SQLite 只读快照初始化，每个访客的操作保存在自己的会话，服务重启后恢复初始数据。公开演示仅放模拟数据。团队若需要保存真实排班或共用审批记录，可在增加登录和角色权限后再接共享数据库。
+### 启用团队共享排班
+
+Streamlit Community Cloud 的本地文件不保证长期保存。给团队部署时，在 PostgreSQL 中准备一个专用数据库，给应用账号建表以及查询、插入、更新的权限。在应用设置的 **Secrets** 中填写：
+
+```toml
+SHIXUN_DATABASE_URL = "postgresql://用户名:密码@主机:5432/数据库名?sslmode=require"
+SHIXUN_TEAM_PASSWORD = "一串仅发给团队成员的强口令"
+```
+
+首次登录会从仓库内的 SQLite 模拟快照初始化一次。以后打开网页、重新部署或重启服务，都会从 PostgreSQL 读取现有排班。提交请假、同意或拒绝补位、审批和变更单会随排班一起写入。页面轮询版本并在有新修改时刷新，提交旧版本会提示重试。共享模式关闭演示重置，数据库不可用时不会写到会话副本。团队口令控制此演示工作台访问，适用于受信任的实训小组。
+
+本地也可设置 `SHIXUN_SQLITE_PATH=data/shared.sqlite3` 和 `SHIXUN_TEAM_PASSWORD`，验证两个浏览器会话共享同一文件。服务器上使用 PostgreSQL，两个数据库选项只设置一个。连接配置可以使用环境变量或未提交的 `.streamlit/secrets.toml`。
+
+未配置共享数据库时，继续提供独立演示会话。当前保存在各浏览器会话内的临时操作不会迁移到共享数据库。
 
 ## 快速开始
 

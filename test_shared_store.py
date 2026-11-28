@@ -1,0 +1,110 @@
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from unittest import TestCase, mock, skipUnless
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
+
+from shared_store import SharedScheduleStore
+from top_level import SharedScheduleClient
+
+
+def leave(client, request_id, version):
+    return client.submit_leave_event(request_id, dict(
+        employee_id="E1", start_at="2026-11-28T07:30:00+08:00",
+        end_at="2026-11-28T11:30:00+08:00",
+    ), version)
+
+
+def pending(response):
+    invitation, = [row for row in response["data"]["invitations"] if row["status"] == "pending"]
+    return invitation
+
+
+class SharedStoreTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "state.sqlite3"
+
+    def client(self):
+        return SharedScheduleClient(SharedScheduleStore(sqlite_path=self.path))
+
+    def assert_uninitialized(self):
+        self.assertFalse(self.path.exists())
+
+    def test_separate_sessions_and_restart_see_the_same_schedule(self):
+        first, second = self.client(), self.client()
+        self.assert_uninitialized()
+        self.assertEqual(first.get_dashboard_state()["version"], 0)
+        submitted = leave(first, "leave", 0)
+        self.assertTrue(submitted["ok"])
+        invitation = pending(second.get_dashboard_state())
+        accepted = second.handle_candidate_reply("accept", invitation["id"],
+                                                invitation["employee_id"], "yes",
+                                                expected_version=1)
+        self.assertTrue(accepted["ok"])
+        self.assertEqual(first.get_revision(), 2)
+        with mock.patch("top_level._seed", side_effect=AssertionError("seed must run only once")):
+            reopened = self.client()
+            current = reopened.get_dashboard_state()
+            self.assertEqual(current["version"], 2)
+            self.assertEqual(current["data"]["gaps"], [])
+            self.assertEqual(len(current["data"]["change_orders"]), 1)
+            self.assertEqual(current["data"]["metrics"]["replacement_increment"], 12000)
+            self.assertFalse(reopened.reset_demo_scenario("reset", expected_version=2)["ok"])
+            self.assertEqual(reopened.get_revision(), 2)
+
+    def test_simultaneous_writers_do_not_overwrite_or_duplicate(self):
+        first, second = self.client(), self.client()
+        barrier = Barrier(2)
+
+        def submit(client, request):
+            barrier.wait(timeout=5)
+            return leave(client, request, 0)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(submit, client, request)
+                       for client, request in [(first, "first"), (second, "second")]]
+            responses = [future.result(timeout=20) for future in futures]
+        self.assertCountEqual([response["code"] for response in responses],
+                              ["OK", "VERSION_CONFLICT"])
+        key = ("first", "second")[1 if responses[1]["ok"] else 0]
+        reopened = self.client()
+        self.assertTrue(leave(reopened, key, 0)["ok"])
+        current = reopened.get_dashboard_state()
+        self.assertEqual(current["version"], 1)
+        self.assertEqual(len(current["data"]["events"]), 1)
+        self.assertFalse(leave(reopened, "no-version", None)["ok"])
+
+
+@skipUnless(os.getenv("SHIXUN_TEST_POSTGRES_URL"), "requires a disposable PostgreSQL test database")
+class PostgreSQLSharedStoreTests(SharedStoreTests):
+    def setUp(self):
+        import psycopg
+        from psycopg import sql
+
+        base_url = os.environ["SHIXUN_TEST_POSTGRES_URL"]
+        schema = "test_shixun_" + uuid4().hex
+        with psycopg.connect(base_url) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+
+        def cleanup():
+            with psycopg.connect(base_url) as conn:
+                conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+        self.addCleanup(cleanup)
+        url = urlsplit(base_url)
+        query = dict(parse_qsl(url.query))
+        query["options"] = "-csearch_path=" + schema
+        self.url = urlunsplit(url._replace(query=urlencode(query)))
+
+    def assert_uninitialized(self):
+        import psycopg
+        with psycopg.connect(self.url) as conn:
+            self.assertIsNone(conn.execute("SELECT to_regclass('shixun_workspace')").fetchone()[0])
+
+    def client(self):
+        return SharedScheduleClient(SharedScheduleStore(database_url=self.url))
